@@ -56,9 +56,11 @@ npm --prefix apps/launcher run build
 - **Before rotating accounts:** Update `docs/HANDOFF.md` with current branch/commit, verified working state, next exact task, and any open quirks.
 
 ## 6. Current Milestone Status
-- **Active Milestone:** `M0 (v0.1 Foundation)` — Complete & live-verified on `feat/v0.1-foundation`.
-- **One-Command Build & Verify:** `powershell -ExecutionPolicy Bypass -File tools/build-v01.ps1`
+- **Completed Milestone:** `M0 (v0.1 Foundation)` — Merged to `main`, pushed to GitHub, live-verified on Steam FNV PCR (`601/601` files unchanged).
+- **Next Active Milestone:** `M0.2 (v0.2 Engineering Launcher Suite)` — Spec & Plan ready on `main`; implement on branch `feat/v0.2-launcher-suite`.
+  - **v0.2 Spec:** `docs/superpowers/specs/2026-12-31-molo-v02-launcher-suite-design.md`
+  - **v0.2 Plan:** `docs/superpowers/plans/2026-12-31-molo-v02-launcher-suite.md`
+- **One-Command Build & Verify:** `powershell -ExecutionPolicy Bypass -File tools/build-v01.ps1` (upgraded to `tools/build.ps1` in `v0.2`)
 - **Live Steam PCR Smoke Test:** `cargo test --manifest-path apps/launcher/src-tauri/Cargo.toml --test live_pcr_smoke -- --ignored --nocapture`
 - **Built Artifacts (gitignored):** `core/build/Release/MoLo.Core.dll`, `core/build/Release/molo-bootstrap-x86.exe`, `apps/launcher/src-tauri/target/release/molo-launcher.exe`
-- **Spec:** `docs/superpowers/specs/2026-12-31-molo-foundation-design.md`
-- **Plan:** `docs/superpowers/plans/2026-12-31-molo-v01-foundation.md`
+- **v0.1 Spec & Plan:** `docs/superpowers/specs/2026-12-31-molo-foundation-design.md`, `docs/superpowers/plans/2026-12-31-molo-v01-foundation.md`
