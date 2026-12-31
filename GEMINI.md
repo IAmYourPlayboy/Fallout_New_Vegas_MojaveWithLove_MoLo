@@ -56,6 +56,9 @@ npm --prefix apps/launcher run build
 - **Before rotating accounts:** Update `docs/HANDOFF.md` with current branch/commit, verified working state, next exact task, and any open quirks.
 
 ## 6. Current Milestone Status
-- **Active Milestone:** `M0 (v0.1 Foundation)` — In progress on `feat/v0.1-foundation`.
+- **Active Milestone:** `M0 (v0.1 Foundation)` — Complete & live-verified on `feat/v0.1-foundation`.
+- **One-Command Build & Verify:** `powershell -ExecutionPolicy Bypass -File tools/build-v01.ps1`
+- **Live Steam PCR Smoke Test:** `cargo test --manifest-path apps/launcher/src-tauri/Cargo.toml --test live_pcr_smoke -- --ignored --nocapture`
+- **Built Artifacts (gitignored):** `core/build/Release/MoLo.Core.dll`, `core/build/Release/molo-bootstrap-x86.exe`, `apps/launcher/src-tauri/target/release/molo-launcher.exe`
 - **Spec:** `docs/superpowers/specs/2026-12-31-molo-foundation-design.md`
 - **Plan:** `docs/superpowers/plans/2026-12-31-molo-v01-foundation.md`

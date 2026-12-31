@@ -4,18 +4,24 @@
 
 ## Current State
 - **Date:** 2026-12-31
-- **Milestone:** `M0 — v0.1 Foundation Platform`
+- **Milestone:** `M0 — v0.1 Foundation Platform` (**COMPLETE & LIVE-VERIFIED**)
 - **Branch:** `feat/v0.1-foundation` (forked from `main` at `f13dcd9`)
-- **Status:** Starting Task 1 (Governance, Legal Guardrails & IPC Schema)
+- **Build Pipeline:** `powershell -ExecutionPolicy Bypass -File tools/build-v01.ps1` (all 5 stages green)
 
-## Verified Environment Facts
-- **Dev FNV Copy:** `D:\SteamLibrary\steamapps\common\Fallout New Vegas enplczru\`
-  - Edition: `SteamPCR` (`AppID 22490`), `steam_appid.txt` present on disk
-  - `FalloutNV.exe`: `1.4.0.525`, `16,549,392` bytes, SHA-256 `40d5a7c967a1ec5df1dc19c25f8df3ca74480aa95e8755171567f1129a3001fa`
-  - Plugins: `FalloutNV.esm`, `FalloutNV_lang.esp` (0 DLCs)
-- **Toolchains:** Visual Studio 18 (`2026`) C++ x86 + CMake `4.3.1-msvc1`, Rust `1.99.1`, Node `24.19.0`, WebView2 `159.0.4402.78`, Git Bash at `D:\Apps\Git\bin\bash.exe`.
+## Verified Artifacts & Test Results
+- **C++20 `x86` Core (`core/build/Release/`):**
+  - `MoLo.Core.dll` (`199 KB`) — `Win32` runtime core, pattern scanner, PE inspector, POD-SEH `ModuleHost` with M2–M5 stub seams, overlapped Named Pipe client, `CoreHeartbeatModule`, optional `xNVSE` exports.
+  - `molo-bootstrap-x86.exe` (`72 KB`) — native 32-bit `LoadLibraryW` injector (`--mode direct` and `--mode steam-attach`).
+  - `ctest` (`Catch2`): 100% pass, 0 warnings under `/W4`.
+- **Tauri v2 Launcher (`apps/launcher/`):**
+  - `apps/launcher/src-tauri/target/release/molo-launcher.exe` (`9.96 MB`).
+  - Rust unit tests: 15/15 pass, `cargo clippy --all-targets -- -D warnings` clean, `cargo fmt -- --check` clean.
+  - React 19 + strict TS Mojave UI: `tsc --noEmit` 0 errors, Vitest 2/2 pass, Vite production build clean.
+- **Live Steam PCR Verification (`live_pcr_smoke`):**
+  - Auto-discovered `D:\SteamLibrary\steamapps\common\Fallout New Vegas enplczru\` (`SteamPCR 22490`, `1.4.0.525`, SHA-256 `40d5a7c9...`, `FalloutNV.esm` + `FalloutNV_lang.esp`, 0 DLCs).
+  - Injected `MoLo.Core.dll` into real `FalloutNV.exe`, verified `CoreHello`, `Ping`→`Pong` (`0ms`), `Heartbeat` (`2006ms`), `%LOCALAPPDATA%\MojaveWithLove\logs\molo-core.log`, and **601/601 files unchanged** in the Steam folder.
+- **Legal Guard:** `tools/verify-legal.ps1` PASSED.
 
-## Next Exact Steps
-1. Complete Tasks 1–7 of `docs/superpowers/plans/2026-12-31-molo-v01-foundation.md`.
-2. Run live non-destructive verification against Steam PCR copy.
-3. Run whole-branch code review and integrate into `main`.
+## Next Exact Steps (Milestone 1+)
+1. Integrate `feat/v0.1-foundation` into `main` (per user choice).
+2. Begin **M1 (Stability, QoL & Data Layer)** or UI visual polish iterations per Мишута's priority.
