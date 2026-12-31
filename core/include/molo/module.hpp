@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -106,6 +107,7 @@ private:
     };
 
     CoreContext& ctx_;
+    mutable std::mutex mutex_;
     std::vector<Entry> entries_;
 };
 

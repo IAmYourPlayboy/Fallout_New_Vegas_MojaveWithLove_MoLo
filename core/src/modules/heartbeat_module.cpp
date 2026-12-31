@@ -75,6 +75,9 @@ void CoreHeartbeatModule::OnDetach() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    if (ctx_ != nullptr) {
+        ctx_->Ipc().SetMessageHandler(nullptr);
+    }
     if (stop_event_.Valid()) {
         ::SetEvent(stop_event_.Get());
     }

@@ -113,59 +113,101 @@ void ModuleHost::Register(std::unique_ptr<IMoLoModule> module) {
     }
     Entry entry;
     entry.info = module->GetInfo();
-    entry.status = entry.info.default_enabled ? "disabled" : "disabled";
+    entry.status = "disabled";
     entry.module = std::move(module);
+    std::lock_guard<std::mutex> lock(mutex_);
     entries_.push_back(std::move(entry));
 }
 
 void ModuleHost::AttachAll() {
-    for (auto& entry : entries_) {
-        if (!entry.info.default_enabled) {
-            entry.status = "disabled";
-            continue;
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        count = entries_.size();
+    }
+    for (size_t i = 0; i < count; ++i) {
+        IMoLoModule* mod_ptr = nullptr;
+        ModuleInfo info;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (i >= entries_.size()) {
+                break;
+            }
+            if (!entries_[i].info.default_enabled) {
+                entries_[i].status = "disabled";
+                continue;
+            }
+            mod_ptr = entries_[i].module.get();
+            info = entries_[i].info;
         }
-        const std::wstring dump_path = BuildDumpPath(ctx_, entry.info.id);
+        const std::wstring dump_path = BuildDumpPath(ctx_, info.id);
         const wchar_t* dump_cstr = dump_path.empty() ? nullptr : dump_path.c_str();
-        const SehResult r = SehInvokeAttach(entry.module.get(), &ctx_, dump_cstr);
+        const SehResult r = SehInvokeAttach(mod_ptr, &ctx_, dump_cstr);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (i < entries_.size()) {
+                if (r.faulted) {
+                    entries_[i].status = "failed";
+                    entries_[i].attached = false;
+                } else if (r.attached) {
+                    entries_[i].status = "active";
+                    entries_[i].attached = true;
+                } else {
+                    entries_[i].status = "failed";
+                    entries_[i].attached = false;
+                }
+            }
+        }
         if (r.faulted) {
-            entry.status = "failed";
-            entry.attached = false;
             ctx_.Logger().Log(
-                "error", entry.info.id,
+                "error", info.id,
                 "Module faulted during OnAttach with SEH code " + FormatHexCode(r.exception_code));
         } else if (r.attached) {
-            entry.status = "active";
-            entry.attached = true;
-            ctx_.Logger().Log("info", entry.info.id, "Module attached cleanly");
+            ctx_.Logger().Log("info", info.id, "Module attached cleanly");
         } else {
-            entry.status = "failed";
-            entry.attached = false;
-            ctx_.Logger().Log("warn", entry.info.id, "Module OnAttach returned false");
+            ctx_.Logger().Log("warn", info.id, "Module OnAttach returned false");
         }
     }
 }
 
 void ModuleHost::DetachAll() {
-    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-        if (!it->attached) {
-            continue;
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        count = entries_.size();
+    }
+    for (size_t rev = count; rev > 0; --rev) {
+        const size_t i = rev - 1;
+        IMoLoModule* mod_ptr = nullptr;
+        ModuleInfo info;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (i >= entries_.size() || !entries_[i].attached) {
+                continue;
+            }
+            mod_ptr = entries_[i].module.get();
+            info = entries_[i].info;
         }
-        const std::wstring dump_path = BuildDumpPath(ctx_, it->info.id);
+        const std::wstring dump_path = BuildDumpPath(ctx_, info.id);
         const wchar_t* dump_cstr = dump_path.empty() ? nullptr : dump_path.c_str();
-        const SehResult r = SehInvokeDetach(it->module.get(), dump_cstr);
-        it->attached = false;
+        const SehResult r = SehInvokeDetach(mod_ptr, dump_cstr);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (i < entries_.size()) {
+                entries_[i].attached = false;
+                entries_[i].status = r.faulted ? "failed" : "disabled";
+            }
+        }
         if (r.faulted) {
-            it->status = "failed";
             ctx_.Logger().Log(
-                "error", it->info.id,
+                "error", info.id,
                 "Module faulted during OnDetach with SEH code " + FormatHexCode(r.exception_code));
-        } else {
-            it->status = "disabled";
         }
     }
 }
 
 std::vector<ModuleRecord> ModuleHost::Statuses() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<ModuleRecord> out;
     out.reserve(entries_.size());
     for (const auto& entry : entries_) {

@@ -293,14 +293,44 @@ pub fn inspect_installation(
         )));
     }
 
-    let pe = inspect_exe(&exe_path)?;
+    let (pe_opt, exe_error) = match inspect_exe(&exe_path) {
+        Ok(pe) => (Some(pe), None),
+        Err(MoLoError::InvalidExecutable(reason)) => (None, Some(reason)),
+        Err(err) => return Err(err),
+    };
+
     let appid_txt = read_steam_appid_txt(path);
     let steam_appid_txt_present = appid_txt.is_some();
-    let (edition, steam_app_id) = resolve_edition(path, &pe.sha256_hex, appid_txt, source_hint);
+    let sha256_str = pe_opt.as_ref().map(|p| p.sha256_hex.as_str()).unwrap_or("");
+    let (edition, steam_app_id) = resolve_edition(path, sha256_str, appid_txt, source_hint);
     let xnvse = detect_xnvse(path);
     let (capabilities, mut health_checks) = scan_data_plugins(path);
 
-    if !pe.is_laa_4gb {
+    if let Some(reason) = exe_error {
+        health_checks.insert(
+            0,
+            HealthCheck {
+                code: "INVALID_EXECUTABLE".to_string(),
+                level: HealthLevel::Error,
+                message: format!(
+                    "Файл FalloutNV.exe повреждён или не является корректным PE-файлом ({reason}). Проверьте целостность файлов игры."
+                ),
+            },
+        );
+    }
+
+    let is_laa_4gb = pe_opt.as_ref().is_some_and(|p| p.is_laa_4gb);
+    let exe_size_bytes = pe_opt
+        .as_ref()
+        .map(|p| p.size_bytes)
+        .or_else(|| fs::metadata(&exe_path).ok().map(|m| m.len()))
+        .unwrap_or(0);
+    let exe_version = pe_opt.as_ref().and_then(|p| p.file_version.clone());
+    let exe_sha256 = pe_opt
+        .map(|p| p.sha256_hex)
+        .unwrap_or_else(|| "0".repeat(64));
+
+    if !is_laa_4gb && health_checks.iter().all(|c| c.code != "INVALID_EXECUTABLE") {
         health_checks.push(HealthCheck {
             code: "LAA_DISABLED".to_string(),
             level: HealthLevel::Warning,
@@ -345,10 +375,10 @@ pub fn inspect_installation(
         steam_appid_txt_present,
         install_path: normalized_root,
         exe_path: exe_path.to_string_lossy().to_string(),
-        exe_version: pe.file_version,
-        exe_size_bytes: pe.size_bytes,
-        exe_sha256: pe.sha256_hex,
-        is_laa_4gb: pe.is_laa_4gb,
+        exe_version,
+        exe_size_bytes,
+        exe_sha256,
+        is_laa_4gb,
         xnvse,
         capabilities,
         health_checks,
@@ -633,5 +663,22 @@ mod tests {
         ]);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].1, Some(Edition::SteamPCR));
+    }
+
+    #[test]
+    fn corrupt_exe_surfaces_health_error_instead_of_vanishing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        fs::write(root.join("FalloutNV.exe"), b"CORRUPT_NOT_PE").expect("corrupt exe");
+        let data = root.join("Data");
+        fs::create_dir(&data).expect("data");
+        fs::write(data.join("FalloutNV.esm"), b"TES4").expect("esm");
+
+        let inst = inspect_installation(root, Some(Edition::SteamPCR))
+            .expect("corrupt exe should return diagnostic installation instead of Err");
+        assert!(inst
+            .health_checks
+            .iter()
+            .any(|c| c.code == "INVALID_EXECUTABLE" && c.level == HealthLevel::Error));
     }
 }

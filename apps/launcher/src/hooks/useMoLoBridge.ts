@@ -70,23 +70,23 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
 
   useEffect(() => {
     void rescan();
-    void getBridgeState()
-      .then((snap) => setBridge(snap))
-      .catch(() => {});
 
     let unlisten: (() => void) | null = null;
     let active = true;
+    let receivedLiveEvent = false;
 
     void subscribeBridgeEvents({
       onStatus: (ev) => {
+        receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
           state: ev.state,
-          pid: ev.pid ?? prev.pid,
+          pid: ev.pid,
           message: ev.message,
         }));
       },
       onHello: (hello) => {
+        receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
           state: "connected",
@@ -95,6 +95,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         }));
       },
       onHeartbeat: (hb) => {
+        receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
           heartbeat_count: hb.count,
@@ -102,20 +103,29 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         }));
       },
       onLog: (log) => {
+        receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
           logs: [...prev.logs.slice(-499), log],
         }));
       },
       onPong: (pong) => {
+        receivedLiveEvent = true;
         setLastPingRttMs(pong.rtt_ms);
       },
     }).then((fn) => {
-      if (active) {
-        unlisten = fn;
-      } else {
+      if (!active) {
         fn();
+        return;
       }
+      unlisten = fn;
+      void getBridgeState()
+        .then((snap) => {
+          if (active && !receivedLiveEvent) {
+            setBridge(snap);
+          }
+        })
+        .catch(() => {});
     });
 
     return () => {
@@ -150,11 +160,15 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
     }
     setActionError(null);
     setLastPingRttMs(null);
-    setBridge((prev) => ({
-      ...prev,
+    setBridge({
       state: "launching",
+      pid: null,
       message: "Запуск FalloutNV.exe и внедрение MoLo.Core.dll...",
-    }));
+      hello: null,
+      heartbeat_count: 0,
+      last_uptime_ms: null,
+      logs: [],
+    });
     try {
       const res = await launchGame(selectedInstallation.id);
       setBridge((prev) => ({

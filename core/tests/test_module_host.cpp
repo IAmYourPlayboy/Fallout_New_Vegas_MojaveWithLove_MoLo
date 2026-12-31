@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "molo/heartbeat_module.hpp"
 #include "molo/module.hpp"
 
 using namespace molo;
@@ -28,9 +29,12 @@ public:
 
 class NullIpc final : public IIpcClient {
 public:
+    bool has_handler = false;
     bool SendJson(std::string_view /*json_utf8*/) override { return false; }
     bool IsConnected() const noexcept override { return false; }
-    void SetMessageHandler(MessageHandler /*handler*/) override {}
+    void SetMessageHandler(MessageHandler handler) override {
+        has_handler = static_cast<bool>(handler);
+    }
 };
 
 class NullScanner final : public IPatternScanner {
@@ -144,4 +148,13 @@ TEST_CASE("ModuleHost isolates Win32 SEH faults and marks faulting module failed
 
     host.DetachAll();
     CHECK(events == std::vector<std::string>{"attach:Survivor", "detach:Survivor"});
+}
+
+TEST_CASE("CoreHeartbeatModule clears IPC message handler on OnDetach", "[core][heartbeat]") {
+    MockContext ctx;
+    CoreHeartbeatModule mod;
+    REQUIRE(mod.OnAttach(ctx));
+    CHECK(ctx.ipc.has_handler);
+    mod.OnDetach();
+    CHECK_FALSE(ctx.ipc.has_handler);
 }

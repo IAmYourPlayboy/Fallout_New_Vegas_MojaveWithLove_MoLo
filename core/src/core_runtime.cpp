@@ -32,7 +32,8 @@ namespace molo {
 namespace {
 
 std::atomic<bool> g_started{false};
-HANDLE g_shutdown_event = nullptr;
+std::atomic<bool> g_shutdown_requested{false};
+std::atomic<HANDLE> g_shutdown_event{nullptr};
 
 std::string GetEnvUtf8(const wchar_t* name) {
     const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
@@ -126,18 +127,22 @@ public:
             }
         }
         if (ipc_.IsConnected()) {
-            const nlohmann::json ev = {
-                {"v", 1},
-                {"type", "LogEvent"},
-                {"ts_ms", ts},
-                {"payload",
-                 {
-                     {"level", level},
-                     {"module", module},
-                     {"message", message},
-                 }},
-            };
-            ipc_.SendJson(ev.dump());
+            try {
+                const nlohmann::json ev = {
+                    {"v", 1},
+                    {"type", "LogEvent"},
+                    {"ts_ms", ts},
+                    {"payload",
+                     {
+                         {"level", level},
+                         {"module", module},
+                         {"message", message},
+                     }},
+                };
+                ipc_.SendJson(ev.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            } catch (...) {
+                // Never allow logging serialization failures to crash the host game process
+            }
         }
     }
 
@@ -208,15 +213,19 @@ void CoreRuntime::StartOnce() {
     if (g_started.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    if (g_shutdown_event == nullptr) {
-        g_shutdown_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_shutdown_event.store(ev, std::memory_order_release);
+    if (g_shutdown_requested.load(std::memory_order_acquire) && ev != nullptr) {
+        ::SetEvent(ev);
     }
     Run();
 }
 
 void CoreRuntime::RequestShutdown() {
-    if (g_shutdown_event != nullptr) {
-        ::SetEvent(g_shutdown_event);
+    g_shutdown_requested.store(true, std::memory_order_release);
+    HANDLE ev = g_shutdown_event.load(std::memory_order_acquire);
+    if (ev != nullptr) {
+        ::SetEvent(ev);
     }
 }
 
@@ -297,8 +306,9 @@ void CoreRuntime::Run() {
     module_host.Register(std::make_unique<CoreHeartbeatModule>());
     module_host.AttachAll();
 
-    if (g_shutdown_event != nullptr) {
-        ::WaitForSingleObject(g_shutdown_event, INFINITE);
+    HANDLE shutdown_ev = g_shutdown_event.load(std::memory_order_acquire);
+    if (shutdown_ev != nullptr && !g_shutdown_requested.load(std::memory_order_acquire)) {
+        ::WaitForSingleObject(shutdown_ev, INFINITE);
     }
 
     module_host.DetachAll();

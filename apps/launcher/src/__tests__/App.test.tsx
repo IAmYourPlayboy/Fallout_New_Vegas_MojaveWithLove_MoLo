@@ -150,5 +150,22 @@ describe("MoLo Launcher UI", () => {
 
     expect(mockPing).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(/2 мс/i)).toBeInTheDocument();
+
+    // Disconnecting must clear stale PID, and relaunching must reset old logs/heartbeat
+    act(() => {
+      capturedListeners?.onStatus({
+        state: "disconnected",
+        pid: null,
+        message: "Игра завершена",
+      });
+    });
+
+    expect(screen.queryByText(/Подключено · PID 7744/i)).not.toBeInTheDocument();
+
+    const relaunchBtn = screen.getByRole("button", {
+      name: /Запустить Fallout: New Vegas/i,
+    });
+    await user.click(relaunchBtn);
+    expect(screen.queryByText(/Initialized inside PID 7744/i)).not.toBeInTheDocument();
   });
 });

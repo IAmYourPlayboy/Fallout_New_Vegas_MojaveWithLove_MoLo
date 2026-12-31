@@ -44,7 +44,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo fmt --manifest-path $manifest -- --check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo build --release --manifest-path $manifest
+    cargo build --release --manifest-path $manifest --features tauri/custom-protocol
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Output "=== MoLo v0.1 BUILD SUCCEEDED ==="

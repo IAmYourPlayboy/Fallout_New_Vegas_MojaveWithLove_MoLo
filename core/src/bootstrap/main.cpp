@@ -77,8 +77,9 @@ bool InjectDll32(HANDLE process, const std::wstring& dll_path, std::string& out_
 
     const DWORD wait_rc = ::WaitForSingleObject(remote_thread.Get(), 15000);
     if (wait_rc != WAIT_OBJECT_0) {
+        // Do NOT call VirtualFreeEx on timeout: remote LoadLibraryW thread may still be reading
+        // remote_mem; leaking a small path buffer is safer than crashing the target game process.
         out_err = "Timed out waiting for remote LoadLibraryW thread";
-        cleanup();
         return false;
     }
 
@@ -98,12 +99,17 @@ std::string QueryProcessPathUtf8(DWORD pid) {
         return {};
     }
     std::wstring buf(MAX_PATH, L'\0');
-    DWORD size = static_cast<DWORD>(buf.size());
-    if (!::QueryFullProcessImageNameW(proc.Get(), 0, buf.data(), &size)) {
-        return {};
+    for (;;) {
+        DWORD size = static_cast<DWORD>(buf.size());
+        if (::QueryFullProcessImageNameW(proc.Get(), 0, buf.data(), &size)) {
+            buf.resize(size);
+            return WideToUtf8(buf);
+        }
+        if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
     }
-    buf.resize(size);
-    return WideToUtf8(buf);
 }
 
 DWORD FindProcessByExactPath(const std::string& expected_exe_utf8) {

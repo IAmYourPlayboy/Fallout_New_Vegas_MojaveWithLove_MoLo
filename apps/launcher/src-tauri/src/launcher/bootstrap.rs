@@ -119,6 +119,55 @@ pub fn remove_session_handshake(data_dir: &Path) {
     let _ = fs::remove_file(session_handshake_path(data_dir));
 }
 
+pub fn remove_session_handshake_for(data_dir: &Path, session_id: &str) {
+    let path = session_handshake_path(data_dir);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<SessionHandshakeFile>(&raw) {
+            if parsed.session_id == session_id {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub async fn wait_for_process_exit(pid: u32) -> Option<u32> {
+    tokio::task::spawn_blocking(move || {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        unsafe {
+            let Ok(handle) = OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) else {
+                return Some(0);
+            };
+            let wait_rc = WaitForSingleObject(handle, INFINITE);
+            let mut exit_code = 0u32;
+            let code =
+                if wait_rc == WAIT_OBJECT_0 && GetExitCodeProcess(handle, &mut exit_code).is_ok() {
+                    Some(exit_code)
+                } else {
+                    None
+                };
+            let _ = CloseHandle(handle);
+            code
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+pub async fn wait_for_process_exit(_pid: u32) -> Option<u32> {
+    std::future::pending().await
+}
+
 pub fn resolve_runtime_binaries(
     resource_dir: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), MoLoError> {
@@ -179,6 +228,11 @@ pub async fn run_bootstrapper(
     data_dir: &Path,
 ) -> Result<u32, MoLoError> {
     let mut cmd = Command::new(bootstrapper);
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW prevents flashing a black console window when launching from the GUI
+        cmd.creation_flags(0x0800_0000);
+    }
     match mode {
         LaunchMode::Direct => {
             cmd.arg("--mode")
@@ -369,5 +423,25 @@ mod tests {
         guard
             .try_begin_launch()
             .expect("retry after error should succeed");
+    }
+
+    #[test]
+    fn remove_session_handshake_for_id_preserves_newer_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let newer = SessionHandshakeFile {
+            session_id: "session-new".into(),
+            pipe_name: r"\\.\pipe\MoLo_IPC_new".into(),
+            edition: "SteamPCR".into(),
+            expected_exe_path: r"D:\Games\FNV\FalloutNV.exe".into(),
+            expires_at_unix_ms: 9_999_999_999_999,
+        };
+        let path = write_session_handshake(tmp.path(), &newer).expect("write ok");
+        remove_session_handshake_for(tmp.path(), "session-old");
+        assert!(
+            path.is_file(),
+            "old session must not delete newer handshake"
+        );
+        remove_session_handshake_for(tmp.path(), "session-new");
+        assert!(!path.exists(), "matching session must delete handshake");
     }
 }

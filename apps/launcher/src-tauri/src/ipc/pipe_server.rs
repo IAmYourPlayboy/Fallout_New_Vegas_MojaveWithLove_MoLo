@@ -60,7 +60,8 @@ impl PipeSessionHandle {
 
         match tokio::time::timeout(Duration::from_secs(3), rx).await {
             Ok(Ok(res)) => Ok(res),
-            _ => {
+            Ok(Err(_)) => Err(MoLoError::NotConnected),
+            Err(_) => {
                 let mut map = self.pending_pings.lock().await;
                 map.remove(&nonce);
                 Err(MoLoError::HandshakeTimeout(
@@ -102,7 +103,14 @@ pub fn spawn_named_pipe_server(
 
         let (mut reader, mut writer) = tokio::io::split(server);
 
-        let writer_task = tokio::spawn(async move {
+        struct AbortOnDrop(JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let _writer_guard = AbortOnDrop(tokio::spawn(async move {
             while let Some(frame) = write_rx.recv().await {
                 if writer.write_all(&frame).await.is_err() {
                     break;
@@ -111,7 +119,7 @@ pub fn spawn_named_pipe_server(
                     break;
                 }
             }
-        });
+        }));
 
         let disconnect_reason = loop {
             let mut hdr = [0u8; 4];
@@ -148,7 +156,8 @@ pub fn spawn_named_pipe_server(
             }
         };
 
-        writer_task.abort();
+        // Fail any in-flight ping immediately instead of waiting for its 3s timeout
+        pings_for_task.lock().await.clear();
         let _ = event_tx.send(PipeServerEvent::Disconnected(disconnect_reason));
     });
 
@@ -235,6 +244,38 @@ mod tests {
         assert_eq!(pong.nonce, "nonce-42");
         assert_eq!(pong.core_uptime_ms, 1234);
 
+        client_task.await.expect("client done");
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn send_ping_fails_immediately_when_pipe_disconnects() {
+        let pipe_name = format!(r"\\.\pipe\MoLo_Test_{}", uuid::Uuid::new_v4());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = spawn_named_pipe_server(pipe_name.clone(), tx).expect("server spawned");
+
+        let client_pipe = pipe_name.clone();
+        let client_task = tokio::spawn(async move {
+            let mut client = ClientOptions::new()
+                .open(&client_pipe)
+                .expect("client open");
+            let mut hdr = [0u8; 4];
+            let _ = client.read_exact(&mut hdr).await;
+            drop(client);
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        let res = handle.send_ping("drop-me".into()).await;
+        let elapsed = started.elapsed();
+
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "send_ping waited {:?} instead of failing immediately on disconnect",
+            elapsed
+        );
+        let _ = rx.try_recv();
         client_task.await.expect("client done");
         handle.shutdown();
     }

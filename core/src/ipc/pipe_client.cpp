@@ -57,6 +57,8 @@ void NamedPipeClient::Disconnect() {
     if (reader_thread_.joinable()) {
         reader_thread_.join();
     }
+    // Synchronize handle reset with any concurrent SendJson() call
+    std::lock_guard<std::mutex> lock(write_mutex_);
     pipe_.Reset();
 }
 
@@ -89,6 +91,8 @@ bool NamedPipeClient::WriteExact(const uint8_t* data, size_t count) {
             const DWORD wait_rc = ::WaitForMultipleObjects(2, waits, FALSE, 5000);
             if (wait_rc != WAIT_OBJECT_0) {
                 ::CancelIoEx(pipe_.Get(), &ov);
+                DWORD cancelled_bytes = 0;
+                ::GetOverlappedResult(pipe_.Get(), &ov, &cancelled_bytes, TRUE);
                 return false;
             }
             if (!::GetOverlappedResult(pipe_.Get(), &ov, &bytes_written, FALSE)) {
@@ -141,6 +145,8 @@ bool NamedPipeClient::ReadExact(uint8_t* dest, size_t count) {
             const DWORD wait_rc = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
             if (wait_rc != WAIT_OBJECT_0) {
                 ::CancelIoEx(pipe_.Get(), &ov);
+                DWORD cancelled_bytes = 0;
+                ::GetOverlappedResult(pipe_.Get(), &ov, &cancelled_bytes, TRUE);
                 return false;
             }
             if (!::GetOverlappedResult(pipe_.Get(), &ov, &bytes_read, FALSE)) {

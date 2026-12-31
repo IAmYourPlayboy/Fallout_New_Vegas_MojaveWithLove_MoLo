@@ -12,9 +12,9 @@ use crate::discovery::{discover_all, inspect_installation, GameInstallation};
 use crate::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent, PipeSessionHandle};
 use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
 use crate::launcher::bootstrap::{
-    now_unix_ms, remove_session_handshake, resolve_runtime_binaries, run_bootstrapper,
-    select_launch_mode, write_session_handshake, BridgeConnectionState, BridgeSnapshot,
-    LaunchGuard, LaunchResult, PingResult, SessionHandshakeFile,
+    now_unix_ms, remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper,
+    select_launch_mode, wait_for_process_exit, write_session_handshake, BridgeConnectionState,
+    BridgeSnapshot, LaunchGuard, LaunchResult, PingResult, SessionHandshakeFile,
 };
 
 const MAX_STORED_LOGS: usize = 500;
@@ -106,6 +106,30 @@ pub async fn get_bridge_state(state: State<'_, AppState>) -> Result<BridgeSnapsh
     Ok(snap.clone())
 }
 
+async fn fail_launch(
+    app: &AppHandle,
+    guard: &Arc<Mutex<LaunchGuard>>,
+    snapshot: &Arc<Mutex<BridgeSnapshot>>,
+    pid: Option<u32>,
+    message: String,
+) {
+    {
+        let mut snap = snapshot.lock().await;
+        snap.state = BridgeConnectionState::Error;
+        snap.pid = pid;
+        snap.message = Some(message.clone());
+    }
+    guard.lock().await.mark_failed();
+    let _ = app.emit(
+        "bridge:status",
+        BridgeStatusEvent {
+            state: BridgeConnectionState::Error,
+            pid,
+            message: Some(message),
+        },
+    );
+}
+
 #[tauri::command]
 pub async fn launch_game(
     installation_id: String,
@@ -119,6 +143,17 @@ pub async fn launch_game(
         .find(|i| i.id == installation_id)
         .ok_or_else(|| format!("Установка {installation_id} не найдена"))?;
 
+    if inst
+        .health_checks
+        .iter()
+        .any(|c| c.code == "INVALID_EXECUTABLE")
+    {
+        return Err(
+            "Невозможно запустить повреждённый FalloutNV.exe — проверьте целостность файлов игры."
+                .to_string(),
+        );
+    }
+
     {
         let mut guard = state.guard.lock().await;
         guard.try_begin_launch().map_err(|e| e.to_string())?;
@@ -128,7 +163,7 @@ pub async fn launch_game(
     let (bootstrapper, core_dll) = match resolve_runtime_binaries(resource_dir.as_deref()) {
         Ok(pair) => pair,
         Err(err) => {
-            state.guard.lock().await.mark_failed();
+            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
             return Err(err.to_string());
         }
     };
@@ -164,7 +199,7 @@ pub async fn launch_game(
         expires_at_unix_ms: now_unix_ms().saturating_add(60_000),
     };
     if let Err(err) = write_session_handshake(&state.data_dir, &handshake) {
-        state.guard.lock().await.mark_failed();
+        fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
         return Err(err.to_string());
     }
 
@@ -172,8 +207,8 @@ pub async fn launch_game(
     let pipe_handle = match spawn_named_pipe_server(pipe_name.clone(), ev_tx) {
         Ok(h) => Arc::new(h),
         Err(err) => {
-            remove_session_handshake(&state.data_dir);
-            state.guard.lock().await.mark_failed();
+            remove_session_handshake_for(&state.data_dir, &session_id);
+            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
             return Err(err.to_string());
         }
     };
@@ -192,21 +227,8 @@ pub async fn launch_game(
         Ok(pid) => pid,
         Err(err) => {
             pipe_handle.shutdown();
-            remove_session_handshake(&state.data_dir);
-            state.guard.lock().await.mark_failed();
-            {
-                let mut snap = state.snapshot.lock().await;
-                snap.state = BridgeConnectionState::Error;
-                snap.message = Some(err.to_string());
-            }
-            let _ = app.emit(
-                "bridge:status",
-                BridgeStatusEvent {
-                    state: BridgeConnectionState::Error,
-                    pid: None,
-                    message: Some(err.to_string()),
-                },
-            );
+            remove_session_handshake_for(&state.data_dir, &session_id);
+            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
             return Err(err.to_string());
         }
     };
@@ -220,34 +242,33 @@ pub async fn launch_game(
     let guard_arc = Arc::clone(&state.guard);
     let snap_arc = Arc::clone(&state.snapshot);
     let pipe_arc = Arc::clone(&state.active_pipe);
+    let pipe_handle_bg = Arc::clone(&pipe_handle);
+    let session_id_bg = session_id.clone();
     let data_dir = state.data_dir.clone();
 
     tokio::spawn(async move {
         let mut got_hello = false;
         let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
 
-        loop {
+        let proc_exit_fut = wait_for_process_exit(pid);
+        tokio::pin!(proc_exit_fut);
+
+        let (final_state, reason) = loop {
             let next = if !got_hello {
-                match tokio::time::timeout_at(hello_deadline, ev_rx.recv()).await {
-                    Ok(ev) => ev,
-                    Err(_) => {
-                        let msg =
-                            "Таймаут ожидания CoreHello от MoLo.Core.dll (25 сек)".to_string();
-                        guard_arc.lock().await.mark_failed();
-                        {
-                            let mut snap = snap_arc.lock().await;
-                            snap.state = BridgeConnectionState::Error;
-                            snap.message = Some(msg.clone());
-                        }
-                        let _ = app_clone.emit(
-                            "bridge:status",
-                            BridgeStatusEvent {
-                                state: BridgeConnectionState::Error,
-                                pid: Some(pid),
-                                message: Some(msg),
-                            },
+                tokio::select! {
+                    ev = ev_rx.recv() => ev,
+                    code = &mut proc_exit_fut => {
+                        let code_str = code.map(|c| format!("код {c}")).unwrap_or_else(|| "неизвестный код".to_string());
+                        break (
+                            BridgeConnectionState::Error,
+                            format!("FalloutNV.exe (PID {pid}) завершился до подключения MoLo.Core ({code_str})."),
                         );
-                        break;
+                    }
+                    _ = tokio::time::sleep_until(hello_deadline) => {
+                        break (
+                            BridgeConnectionState::Error,
+                            "Таймаут ожидания CoreHello от MoLo.Core.dll (25 сек)".to_string(),
+                        );
                     }
                 }
             } else {
@@ -255,14 +276,21 @@ pub async fn launch_game(
             };
 
             let Some(event) = next else {
-                break;
+                break (
+                    if got_hello {
+                        BridgeConnectionState::Disconnected
+                    } else {
+                        BridgeConnectionState::Error
+                    },
+                    "Канал IPC закрыт".to_string(),
+                );
             };
 
             match event {
                 PipeServerEvent::Incoming(IpcEnvelope { message, .. }) => match message {
                     IpcMessage::CoreHello(hello) => {
                         got_hello = true;
-                        remove_session_handshake(&data_dir);
+                        remove_session_handshake_for(&data_dir, &session_id_bg);
                         guard_arc.lock().await.mark_connected();
                         {
                             let mut snap = snap_arc.lock().await;
@@ -309,55 +337,61 @@ pub async fn launch_game(
                     }
                     IpcMessage::Pong(_) | IpcMessage::Ping(_) => {}
                     IpcMessage::CoreShutdown(bye) => {
-                        guard_arc.lock().await.mark_disconnected();
-                        {
-                            let mut snap = snap_arc.lock().await;
-                            snap.state = BridgeConnectionState::Disconnected;
-                            snap.message = Some(format!("Игра завершена ({})", bye.reason));
-                        }
-                        let _ = app_clone.emit(
-                            "bridge:status",
-                            BridgeStatusEvent {
-                                state: BridgeConnectionState::Disconnected,
-                                pid: None,
-                                message: Some(format!("Игра завершена ({})", bye.reason)),
-                            },
+                        break (
+                            BridgeConnectionState::Disconnected,
+                            format!("Игра завершена ({})", bye.reason),
                         );
-                        break;
                     }
                 },
                 PipeServerEvent::Disconnected(reason) => {
-                    let final_state = if got_hello {
-                        guard_arc.lock().await.mark_disconnected();
+                    let st = if got_hello {
                         BridgeConnectionState::Disconnected
                     } else {
-                        guard_arc.lock().await.mark_failed();
                         BridgeConnectionState::Error
                     };
-                    {
-                        let mut snap = snap_arc.lock().await;
-                        snap.state = final_state;
-                        snap.pid = None;
-                        snap.message = Some(reason.clone());
-                    }
-                    let _ = app_clone.emit(
-                        "bridge:status",
-                        BridgeStatusEvent {
-                            state: final_state,
-                            pid: None,
-                            message: Some(reason),
-                        },
-                    );
-                    break;
+                    break (st, reason);
                 }
+            }
+        };
+
+        // Clean up session-scoped handshake & pipe handle BEFORE releasing LaunchGuard
+        remove_session_handshake_for(&data_dir, &session_id_bg);
+        {
+            let mut active = pipe_arc.lock().await;
+            if active
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &pipe_handle_bg))
+            {
+                if let Some(h) = active.take() {
+                    h.shutdown();
+                }
+            } else {
+                pipe_handle_bg.shutdown();
             }
         }
 
-        remove_session_handshake(&data_dir);
-        let mut active = pipe_arc.lock().await;
-        if let Some(h) = active.take() {
-            h.shutdown();
+        {
+            let mut snap = snap_arc.lock().await;
+            snap.state = final_state;
+            snap.pid = None;
+            snap.message = Some(reason.clone());
         }
+        {
+            let mut guard = guard_arc.lock().await;
+            if final_state == BridgeConnectionState::Disconnected {
+                guard.mark_disconnected();
+            } else {
+                guard.mark_failed();
+            }
+        }
+        let _ = app_clone.emit(
+            "bridge:status",
+            BridgeStatusEvent {
+                state: final_state,
+                pid: None,
+                message: Some(reason),
+            },
+        );
     });
 
     Ok(LaunchResult {
