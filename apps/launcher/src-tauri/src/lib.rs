@@ -2,6 +2,7 @@ pub mod commands;
 pub mod config;
 pub mod discovery;
 pub mod error;
+pub mod ini;
 pub mod ipc;
 pub mod launcher;
 pub mod profiles;
@@ -27,6 +28,11 @@ pub fn run() {
             commands::get_bridge_state,
             commands::launch_game,
             commands::ping_engine,
+            commands::read_game_ini,
+            commands::save_game_ini,
+            commands::list_ini_backups,
+            commands::restore_ini_backup,
+            commands::list_installation_plugins,
             commands::open_logs_dir,
         ]);
 

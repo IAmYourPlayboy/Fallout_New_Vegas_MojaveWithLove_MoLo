@@ -11,7 +11,14 @@ use crate::config::{
     default_data_dir, load_config, normalize_windows_path_key, save_config,
     validate_social_profile, SocialProfileConfig,
 };
-use crate::discovery::{discover_all, inspect_installation, GameInstallation};
+use crate::discovery::plugins::default_plugins_txt_path;
+use crate::discovery::{
+    discover_all, inspect_installation, list_plugins_for_dir, GameInstallation, PluginEntry,
+};
+use crate::ini::{
+    default_ini_dir, list_ini_backups_in_dir, read_game_ini_in_dir, restore_ini_backup_in_dir,
+    save_game_ini_in_dir, GameIniSettings, IniBackupInfo, IniReadResponse,
+};
 use crate::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent, PipeSessionHandle};
 use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
 use crate::launcher::bootstrap::{
@@ -555,6 +562,60 @@ pub async fn ping_engine(app: AppHandle, state: State<'_, AppState>) -> Result<P
         },
     );
     Ok(res)
+}
+
+#[tauri::command]
+pub fn read_game_ini(state: State<'_, AppState>) -> Result<IniReadResponse, String> {
+    let ini_dir = default_ini_dir().map_err(|e| e.to_string())?;
+    read_game_ini_in_dir(&ini_dir, &state.data_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_game_ini(
+    settings: GameIniSettings,
+    state: State<'_, AppState>,
+) -> Result<IniReadResponse, String> {
+    let ini_dir = default_ini_dir().map_err(|e| e.to_string())?;
+    save_game_ini_in_dir(&ini_dir, &state.data_dir, &settings).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_ini_backups(state: State<'_, AppState>) -> Result<Vec<IniBackupInfo>, String> {
+    list_ini_backups_in_dir(&state.data_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_ini_backup(
+    backup_id: String,
+    state: State<'_, AppState>,
+) -> Result<IniReadResponse, String> {
+    let ini_dir = default_ini_dir().map_err(|e| e.to_string())?;
+    restore_ini_backup_in_dir(&ini_dir, &state.data_dir, &backup_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_installation_plugins(
+    installation_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<PluginEntry>, String> {
+    let inst = {
+        let cached = state.installations_cache.lock().await;
+        cached.iter().find(|i| i.id == installation_id).cloned()
+    };
+    let inst = match inst {
+        Some(found) => found,
+        None => {
+            let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+            let all = discover_all(&cfg.custom_paths);
+            *state.installations_cache.lock().await = all.clone();
+            all.into_iter()
+                .find(|i| i.id == installation_id)
+                .ok_or_else(|| format!("Установка {installation_id} не найдена"))?
+        }
+    };
+    let ptxt = default_plugins_txt_path();
+    list_plugins_for_dir(std::path::Path::new(&inst.install_path), ptxt.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -1,0 +1,189 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::MoLoError;
+
+const KNOWN_DLC_TAGS: &[(&str, &str)] = &[
+    ("deadmoney.esm", "DeadMoney"),
+    ("honesthearts.esm", "HonestHearts"),
+    ("oldworldblues.esm", "OldWorldBlues"),
+    ("lonesomeroad.esm", "LonesomeRoad"),
+    ("gunrunnersarsenal.esm", "GunRunnersArsenal"),
+    ("classicpack.esm", "CouriersStash"),
+    ("mercenarypack.esm", "CouriersStash"),
+    ("tribalpack.esm", "CouriersStash"),
+    ("caravanpack.esm", "CouriersStash"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginEntry {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub is_master: bool,
+    pub is_active: bool,
+    pub is_pcr_lang: bool,
+    pub dlc_tag: Option<String>,
+    pub load_order_index: Option<usize>,
+}
+
+pub fn default_plugins_txt_path() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|local| PathBuf::from(local).join("FalloutNV").join("plugins.txt"))
+}
+
+fn parse_plugins_txt(path: &Path) -> HashMap<String, usize> {
+    let mut active = HashMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return active;
+    };
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut idx = 0usize;
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let std::collections::hash_map::Entry::Vacant(e) = active.entry(lower) {
+            e.insert(idx);
+            idx += 1;
+        }
+    }
+    active
+}
+
+pub fn list_plugins_for_dir(
+    install_dir: &Path,
+    plugins_txt_path: Option<&Path>,
+) -> Result<Vec<PluginEntry>, MoLoError> {
+    let data_dir = install_dir.join("Data");
+    if !data_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let active_map = plugins_txt_path.map(parse_plugins_txt).unwrap_or_default();
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&data_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if !matches!(ext.as_str(), "esm" | "esp") {
+            continue;
+        }
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = filename.to_ascii_lowercase();
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let is_master = ext == "esm";
+        let is_pcr_lang = lower == "falloutnv_lang.esp";
+        let dlc_tag = KNOWN_DLC_TAGS
+            .iter()
+            .find(|&&(f, _)| f == lower)
+            .map(|&(_, tag)| tag.to_string());
+
+        let mut load_order_index = active_map.get(&lower).copied();
+        let is_active = if lower == "falloutnv.esm" {
+            // FalloutNV.esm is implicitly loaded by the engine even if absent from plugins.txt
+            if load_order_index.is_none() {
+                load_order_index = Some(0);
+            }
+            true
+        } else {
+            load_order_index.is_some()
+        };
+
+        entries.push(PluginEntry {
+            filename: filename.to_string(),
+            size_bytes,
+            is_master,
+            is_active,
+            is_pcr_lang,
+            dlc_tag,
+            load_order_index,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        let a_key = (
+            a.load_order_index.unwrap_or(usize::MAX),
+            !a.is_master,
+            a.filename.to_ascii_lowercase(),
+        );
+        let b_key = (
+            b.load_order_index.unwrap_or(usize::MAX),
+            !b.is_master,
+            b.filename.to_ascii_lowercase(),
+        );
+        a_key.cmp(&b_key)
+    });
+
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn cross_references_data_plugins_with_plugins_txt_read_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("Data");
+        fs::create_dir_all(&data).expect("mkdir");
+        fs::write(data.join("FalloutNV.esm"), b"123456").expect("base");
+        fs::write(data.join("FalloutNV_lang.esp"), b"1234").expect("lang");
+        fs::write(data.join("DeadMoney.esm"), b"12345").expect("dm");
+        fs::write(data.join("CustomMod.esp"), b"12").expect("custom");
+
+        let ptxt = tmp.path().join("plugins.txt");
+        fs::write(
+            &ptxt,
+            "# Comment line\r\n\r\nfalloutnv.esm\r\nDeadMoney.esm\r\nFalloutNV_lang.esp\r\n",
+        )
+        .expect("ptxt");
+
+        let entries = list_plugins_for_dir(tmp.path(), Some(&ptxt)).expect("list ok");
+        assert_eq!(entries.len(), 4);
+
+        let base = entries
+            .iter()
+            .find(|e| e.filename == "FalloutNV.esm")
+            .expect("base");
+        assert!(base.is_master && base.is_active);
+        assert_eq!(base.load_order_index, Some(0));
+
+        let dm = entries
+            .iter()
+            .find(|e| e.filename == "DeadMoney.esm")
+            .expect("dm");
+        assert_eq!(dm.dlc_tag.as_deref(), Some("DeadMoney"));
+        assert!(dm.is_active);
+
+        let lang = entries
+            .iter()
+            .find(|e| e.filename == "FalloutNV_lang.esp")
+            .expect("lang");
+        assert!(lang.is_pcr_lang && lang.is_active && !lang.is_master);
+
+        let custom = entries
+            .iter()
+            .find(|e| e.filename == "CustomMod.esp")
+            .expect("custom");
+        assert!(!custom.is_active);
+        assert_eq!(custom.load_order_index, None);
+    }
+}
