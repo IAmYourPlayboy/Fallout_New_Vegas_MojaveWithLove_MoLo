@@ -80,6 +80,7 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
         edition: pcr.edition.as_str().to_string(),
         expected_exe_path: pcr.exe_path.clone(),
         expires_at_unix_ms: now_unix_ms().saturating_add(60_000),
+        config_path: None,
     };
     write_session_handshake(&data_dir, &hs).expect("handshake written");
 
@@ -94,6 +95,7 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
         &session_id,
         &pipe_name,
         &data_dir,
+        None,
     )
     .await
     .expect("bootstrapper launched FalloutNV.exe");

@@ -26,6 +26,8 @@ pub struct SessionHandshakeFile {
     pub edition: String,
     pub expected_exe_path: String,
     pub expires_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +220,7 @@ pub fn resolve_runtime_binaries(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_bootstrapper(
     bootstrapper: &Path,
     core_dll: &Path,
@@ -226,6 +229,7 @@ pub async fn run_bootstrapper(
     session_id: &str,
     pipe_name: &str,
     data_dir: &Path,
+    config_path: Option<&Path>,
 ) -> Result<u32, MoLoError> {
     let mut cmd = Command::new(bootstrapper);
     #[cfg(windows)]
@@ -266,6 +270,9 @@ pub async fn run_bootstrapper(
         .env("MOLO_PIPE_NAME", pipe_name)
         .env("MOLO_DATA_DIR", data_dir)
         .env("MOLO_EDITION", inst.edition.as_str());
+    if let Some(cfg_path) = config_path {
+        cmd.env("MOLO_CONFIG_PATH", cfg_path);
+    }
 
     let output = cmd.output().await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -397,6 +404,7 @@ mod tests {
             edition: "SteamPCR".into(),
             expected_exe_path: r"D:\Игры\Fallout New Vegas enplczru\FalloutNV.exe".into(),
             expires_at_unix_ms: 9_999_999_999_999,
+            config_path: Some(r"D:\Игры\molo.config.json".into()),
         };
         let path = write_session_handshake(tmp.path(), &hs).expect("write ok");
         assert!(path.is_file());
@@ -434,6 +442,7 @@ mod tests {
             edition: "SteamPCR".into(),
             expected_exe_path: r"D:\Games\FNV\FalloutNV.exe".into(),
             expires_at_unix_ms: 9_999_999_999_999,
+            config_path: None,
         };
         let path = write_session_handshake(tmp.path(), &newer).expect("write ok");
         remove_session_handshake_for(tmp.path(), "session-old");

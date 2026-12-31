@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod error;
 pub mod ipc;
 pub mod launcher;
+pub mod profiles;
 
 use commands::AppState;
 
@@ -18,6 +19,11 @@ pub fn run() {
             commands::remove_custom_installation,
             commands::get_social_profile,
             commands::save_social_profile,
+            commands::list_profiles,
+            commands::create_profile,
+            commands::update_profile,
+            commands::delete_profile,
+            commands::set_active_profile,
             commands::get_bridge_state,
             commands::launch_game,
             commands::ping_engine,

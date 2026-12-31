@@ -19,6 +19,9 @@ use crate::launcher::bootstrap::{
     select_launch_mode, wait_for_process_exit, write_session_handshake, BridgeConnectionState,
     BridgeSnapshot, LaunchGuard, LaunchResult, PingResult, SessionHandshakeFile,
 };
+use crate::profiles::{
+    self, CreateProfileRequest, MoLoProfile, ProfilesState, UpdateProfileRequest,
+};
 
 const MAX_STORED_LOGS: usize = 500;
 
@@ -137,6 +140,43 @@ pub fn save_social_profile(
 }
 
 #[tauri::command]
+pub fn list_profiles(state: State<'_, AppState>) -> Result<ProfilesState, String> {
+    profiles::load_or_seed_profiles(&state.data_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_profile(
+    req: CreateProfileRequest,
+    state: State<'_, AppState>,
+) -> Result<MoLoProfile, String> {
+    profiles::create_profile(&state.data_dir, req).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_profile(
+    req: UpdateProfileRequest,
+    state: State<'_, AppState>,
+) -> Result<MoLoProfile, String> {
+    profiles::update_profile(&state.data_dir, req).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_profile(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<ProfilesState, String> {
+    profiles::delete_profile(&state.data_dir, &profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_active_profile(
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<ProfilesState, String> {
+    profiles::set_active_profile(&state.data_dir, &profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn get_bridge_state(state: State<'_, AppState>) -> Result<BridgeSnapshot, String> {
     let snap = state.snapshot.lock().await;
     Ok(snap.clone())
@@ -169,6 +209,7 @@ async fn fail_launch(
 #[tauri::command]
 pub async fn launch_game(
     installation_id: String,
+    profile_id: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LaunchResult, String> {
@@ -237,12 +278,40 @@ pub async fn launch_game(
         },
     );
 
+    let profiles_state =
+        profiles::load_or_seed_profiles(&state.data_dir).map_err(|e| e.to_string())?;
+    let selected_profile = profile_id
+        .as_deref()
+        .and_then(|pid| profiles_state.profiles.iter().find(|p| p.id == pid))
+        .or_else(|| {
+            profiles_state
+                .profiles
+                .iter()
+                .find(|p| p.id == profiles_state.active_profile_id)
+        })
+        .or_else(|| profiles_state.profiles.first())
+        .cloned();
+
+    let runtime_config_path = match &selected_profile {
+        Some(prof) => match profiles::write_profile_runtime_config(&state.data_dir, prof) {
+            Ok(p) => Some(p),
+            Err(err) => {
+                fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+                return Err(err.to_string());
+            }
+        },
+        None => None,
+    };
+
     let handshake = SessionHandshakeFile {
         session_id: session_id.clone(),
         pipe_name: pipe_name.clone(),
         edition: inst.edition.as_str().to_string(),
         expected_exe_path: inst.exe_path.clone(),
         expires_at_unix_ms: now_unix_ms().saturating_add(60_000),
+        config_path: runtime_config_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
     };
     if let Err(err) = write_session_handshake(&state.data_dir, &handshake) {
         fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
@@ -267,6 +336,7 @@ pub async fn launch_game(
         &session_id,
         &pipe_name,
         &state.data_dir,
+        runtime_config_path.as_deref(),
     )
     .await
     {
@@ -278,6 +348,10 @@ pub async fn launch_game(
             return Err(err.to_string());
         }
     };
+
+    if let Some(prof) = &selected_profile {
+        let _ = profiles::record_profile_launch(&state.data_dir, &prof.id, now_unix_ms());
+    }
 
     {
         let mut active = state.active_pipe.lock().await;
