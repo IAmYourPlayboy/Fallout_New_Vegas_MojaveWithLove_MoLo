@@ -1,0 +1,308 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <bcrypt.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <sstream>
+#include <vector>
+
+#include "molo/core_runtime.hpp"
+#include "molo/heartbeat_module.hpp"
+#include "molo/module.hpp"
+#include "molo/pattern_scanner.hpp"
+#include "molo/pe_inspector.hpp"
+#include "molo/pipe_client.hpp"
+#include "molo/session_handshake.hpp"
+#include "molo/win32_raii.hpp"
+
+namespace molo {
+
+namespace {
+
+std::atomic<bool> g_started{false};
+HANDLE g_shutdown_event = nullptr;
+
+std::string GetEnvUtf8(const wchar_t* name) {
+    const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) {
+        return {};
+    }
+    std::wstring buf(needed, L'\0');
+    const DWORD written = ::GetEnvironmentVariableW(name, buf.data(), needed);
+    buf.resize(written);
+    return WideToUtf8(buf);
+}
+
+std::string GetCurrentExePathUtf8() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            return WideToUtf8(buf);
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+uint64_t CurrentUnixMs() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+std::string ComputeFileSha256Hex(const std::wstring& path) {
+    std::ifstream file(std::filesystem::path(path), std::ios::binary);
+    if (!file) {
+        return std::string(64, '0');
+    }
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (::BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
+        return std::string(64, '0');
+    }
+
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    std::string hex(64, '0');
+    if (::BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+        std::vector<char> chunk(65536);
+        while (file) {
+            file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            const auto got = file.gcount();
+            if (got > 0) {
+                ::BCryptHashData(
+                    hash, reinterpret_cast<PUCHAR>(chunk.data()), static_cast<ULONG>(got), 0);
+            }
+        }
+        unsigned char digest[32]{};
+        if (::BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            for (size_t i = 0; i < 32; ++i) {
+                hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
+                hex[i * 2 + 1] = kHex[digest[i] & 0xF];
+            }
+        }
+        ::BCryptDestroyHash(hash);
+    }
+    ::BCryptCloseAlgorithmProvider(alg, 0);
+    return hex;
+}
+
+class FileAndIpcLogger final : public ILogger {
+public:
+    FileAndIpcLogger(std::string data_dir_utf8, IIpcClient& ipc) : ipc_(ipc) {
+        if (!data_dir_utf8.empty()) {
+            std::error_code ec;
+            const auto logs_dir = std::filesystem::path(Utf8ToWide(data_dir_utf8)) / L"logs";
+            std::filesystem::create_directories(logs_dir, ec);
+            if (!ec) {
+                file_.open(logs_dir / L"molo-core.log", std::ios::out | std::ios::app);
+            }
+        }
+    }
+
+    void Log(std::string_view level, std::string_view module, std::string_view message) override {
+        const uint64_t ts = CurrentUnixMs();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (file_.is_open()) {
+                file_ << "[" << ts << "] [" << level << "] [" << module << "] " << message << "\n";
+                file_.flush();
+            }
+        }
+        if (ipc_.IsConnected()) {
+            const nlohmann::json ev = {
+                {"v", 1},
+                {"type", "LogEvent"},
+                {"ts_ms", ts},
+                {"payload",
+                 {
+                     {"level", level},
+                     {"module", module},
+                     {"message", message},
+                 }},
+            };
+            ipc_.SendJson(ev.dump());
+        }
+    }
+
+private:
+    IIpcClient& ipc_;
+    std::mutex mu_;
+    std::ofstream file_;
+};
+
+class HostPatternScanner final : public IPatternScanner {
+public:
+    HostPatternScanner(const uint8_t* base, size_t text_offset, size_t text_size)
+        : base_(base), text_offset_(text_offset), text_size_(text_size) {}
+
+    std::optional<size_t> FindInText(std::string_view ida_pattern) const override {
+        if (base_ == nullptr || text_size_ == 0) {
+            return std::nullopt;
+        }
+        auto parsed = memory::ParsePattern(ida_pattern);
+        if (!parsed.Ok()) {
+            return std::nullopt;
+        }
+        const std::span<const uint8_t> text_span(base_ + text_offset_, text_size_);
+        return memory::FindPattern(text_span, *parsed.value);
+    }
+
+private:
+    const uint8_t* base_ = nullptr;
+    size_t text_offset_ = 0;
+    size_t text_size_ = 0;
+};
+
+class RuntimeContext final : public CoreContext {
+public:
+    RuntimeContext(
+        HostInfo host,
+        ipc::NamedPipeClient& ipc,
+        FileAndIpcLogger& logger,
+        HostPatternScanner& scanner)
+        : host_(std::move(host)), ipc_(ipc), logger_(logger), scanner_(scanner) {}
+
+    void BindHost(const ModuleHost* mh) noexcept { module_host_ = mh; }
+
+    ILogger& Logger() override { return logger_; }
+    IIpcClient& Ipc() override { return ipc_; }
+    IPatternScanner& Memory() override { return scanner_; }
+    const HostInfo& Host() const override { return host_; }
+    std::vector<ModuleRecord> ModuleStatuses() const override {
+        return module_host_ != nullptr ? module_host_->Statuses() : std::vector<ModuleRecord>{};
+    }
+
+private:
+    HostInfo host_;
+    ipc::NamedPipeClient& ipc_;
+    FileAndIpcLogger& logger_;
+    HostPatternScanner& scanner_;
+    const ModuleHost* module_host_ = nullptr;
+};
+
+}  // namespace
+
+CoreRuntime& CoreRuntime::Instance() {
+    static CoreRuntime instance;
+    return instance;
+}
+
+void CoreRuntime::StartOnce() {
+    if (g_started.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (g_shutdown_event == nullptr) {
+        g_shutdown_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    Run();
+}
+
+void CoreRuntime::RequestShutdown() {
+    if (g_shutdown_event != nullptr) {
+        ::SetEvent(g_shutdown_event);
+    }
+}
+
+void CoreRuntime::Run() {
+    HostInfo host;
+    host.pid = ::GetCurrentProcessId();
+    host.core_version = "0.1.0";
+    host.exe_path_utf8 = GetCurrentExePathUtf8();
+    host.data_dir_utf8 = GetEnvUtf8(L"MOLO_DATA_DIR");
+    if (host.data_dir_utf8.empty()) {
+        const std::string local_app = GetEnvUtf8(L"LOCALAPPDATA");
+        if (!local_app.empty()) {
+            host.data_dir_utf8 = local_app + "\\MojaveWithLove";
+        }
+    }
+    host.pipe_name_utf8 = GetEnvUtf8(L"MOLO_PIPE_NAME");
+    host.session_id = GetEnvUtf8(L"MOLO_SESSION_ID");
+    host.edition = GetEnvUtf8(L"MOLO_EDITION");
+    if (host.edition.empty()) {
+        host.edition = "Unknown";
+    }
+
+    // Fallback to active-session.json when env vars were stripped (e.g. SteamStub relaunch)
+    if (host.pipe_name_utf8.empty() && !host.data_dir_utf8.empty()) {
+        const auto hs_path = std::filesystem::path(Utf8ToWide(host.data_dir_utf8)) / L"runtime" /
+                             L"active-session.json";
+        std::ifstream hs_file(hs_path, std::ios::binary);
+        if (hs_file) {
+            std::ostringstream ss;
+            ss << hs_file.rdbuf();
+            auto parsed =
+                ParseAndValidateSessionHandshake(ss.str(), host.exe_path_utf8, CurrentUnixMs());
+            if (parsed.Ok()) {
+                host.session_id = parsed.value->session_id;
+                host.pipe_name_utf8 = parsed.value->pipe_name;
+                host.edition = parsed.value->edition;
+            }
+        }
+    }
+
+    const auto* module_base = reinterpret_cast<const uint8_t*>(::GetModuleHandleW(nullptr));
+    size_t text_off = 0;
+    size_t text_size = 0;
+    if (module_base != nullptr) {
+        // Inspect first 4 KiB header window safely
+        auto pe_res = memory::InspectPeBuffer(std::span<const uint8_t>(module_base, 4096u));
+        if (pe_res.Ok()) {
+            host.is_laa_4gb = pe_res.value->is_laa_4gb;
+            text_off = pe_res.value->text_offset;
+            text_size = pe_res.value->text_size;
+        }
+    }
+
+    host.exe_sha256 = ComputeFileSha256Hex(Utf8ToWide(host.exe_path_utf8));
+    host.xnvse_active = (::GetModuleHandleW(L"nvse_1_4.dll") != nullptr);
+
+    ipc::NamedPipeClient ipc_client;
+    FileAndIpcLogger logger(host.data_dir_utf8, ipc_client);
+    HostPatternScanner scanner(module_base, text_off, text_size);
+
+    logger.Log("info", "MoLo.Core",
+               "Initialized inside PID " + std::to_string(host.pid) + " (" + host.edition + ")");
+
+    if (!host.pipe_name_utf8.empty()) {
+        if (ipc_client.Connect(host.pipe_name_utf8, 8000)) {
+            logger.Log("info", "MoLo.Core", "Connected to Launcher IPC pipe");
+        } else {
+            logger.Log("warn", "MoLo.Core", "Could not connect to Launcher IPC pipe");
+        }
+    } else {
+        logger.Log("warn", "MoLo.Core", "No IPC pipe configured; running standalone");
+    }
+
+    RuntimeContext ctx(host, ipc_client, logger, scanner);
+    ModuleHost module_host(ctx);
+    ctx.BindHost(&module_host);
+
+    module_host.Register(std::make_unique<CoreHeartbeatModule>());
+    module_host.AttachAll();
+
+    if (g_shutdown_event != nullptr) {
+        ::WaitForSingleObject(g_shutdown_event, INFINITE);
+    }
+
+    module_host.DetachAll();
+    ipc_client.Disconnect();
+}
+
+}  // namespace molo

@@ -33,6 +33,11 @@ add_library(molo_core_lib STATIC
     src/memory/pattern_scanner.cpp
     src/memory/pe_inspector.cpp
     src/ipc/ipc_framing.cpp
+    src/ipc/pipe_client.cpp
+    src/session_handshake.cpp
+    src/module_host.cpp
+    src/modules/heartbeat_module.cpp
+    src/core_runtime.cpp
 )
 
 target_include_directories(molo_core_lib PUBLIC
@@ -41,10 +46,41 @@ target_include_directories(molo_core_lib PUBLIC
 
 target_link_libraries(molo_core_lib PUBLIC
     nlohmann_json::nlohmann_json
+    bcrypt
+    dbghelp
 )
 
 if(MSVC)
-    target_compile_options(molo_core_lib PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc)
+    target_compile_options(molo_core_lib PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
+endif()
+
+add_library(MoLo.Core SHARED
+    src/dllmain.cpp
+)
+
+set_target_properties(MoLo.Core PROPERTIES
+    OUTPUT_NAME "MoLo.Core"
+)
+
+target_link_libraries(MoLo.Core PRIVATE
+    molo_core_lib
+)
+
+if(MSVC)
+    target_compile_options(MoLo.Core PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
+endif()
+
+add_executable(molo-bootstrap-x86
+    src/bootstrap/main.cpp
+)
+
+target_link_libraries(molo-bootstrap-x86 PRIVATE
+    molo_core_lib
+    shell32
+)
+
+if(MSVC)
+    target_compile_options(molo-bootstrap-x86 PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
 endif()
 
 enable_testing()
@@ -53,6 +89,8 @@ add_executable(molo_core_tests
     tests/test_pattern_scanner.cpp
     tests/test_pe_inspector.cpp
     tests/test_ipc_framing.cpp
+    tests/test_session_handshake.cpp
+    tests/test_module_host.cpp
 )
 
 target_link_libraries(molo_core_tests PRIVATE
@@ -61,7 +99,7 @@ target_link_libraries(molo_core_tests PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(molo_core_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc)
+    target_compile_options(molo_core_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
 endif()
 
 include(CTest)
