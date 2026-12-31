@@ -1,9 +1,12 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+
+use crate::config::atomic_write_string;
 
 use crate::discovery::{Edition, GameInstallation};
 use crate::error::MoLoError;
@@ -43,7 +46,7 @@ pub struct BridgeSnapshot {
     pub hello: Option<CoreHelloPayload>,
     pub heartbeat_count: u64,
     pub last_uptime_ms: Option<u64>,
-    pub logs: Vec<LogEventPayload>,
+    pub logs: VecDeque<LogEventPayload>,
 }
 
 impl Default for BridgeSnapshot {
@@ -55,7 +58,7 @@ impl Default for BridgeSnapshot {
             hello: None,
             heartbeat_count: 0,
             last_uptime_ms: None,
-            logs: Vec::new(),
+            logs: VecDeque::new(),
         }
     }
 }
@@ -107,11 +110,8 @@ pub fn write_session_handshake(
     hs: &SessionHandshakeFile,
 ) -> Result<PathBuf, MoLoError> {
     let path = session_handshake_path(data_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(hs)?;
-    fs::write(&path, json)?;
+    atomic_write_string(&path, &json)?;
     Ok(path)
 }
 

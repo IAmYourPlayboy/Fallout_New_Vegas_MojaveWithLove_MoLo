@@ -240,7 +240,13 @@ int main() {
     std::wstring appid;
     uint32_t timeout_ms = 25000;
 
-    for (int i = 1; i + 1 < argc; i += 2) {
+    for (int i = 1; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            const std::wstring dangling = argv[i];
+            ::LocalFree(argv);
+            EmitError("Missing value for argument: " + WideToUtf8(dangling));
+            return 2;
+        }
         const std::wstring flag = argv[i];
         const std::wstring val = argv[i + 1];
         if (flag == L"--mode") {
@@ -254,7 +260,18 @@ int main() {
         } else if (flag == L"--steam-appid" || flag == L"--appid") {
             appid = val;
         } else if (flag == L"--timeout-ms") {
-            timeout_ms = static_cast<uint32_t>(std::wcstoul(val.c_str(), nullptr, 10));
+            wchar_t* end_ptr = nullptr;
+            const unsigned long parsed = std::wcstoul(val.c_str(), &end_ptr, 10);
+            if (end_ptr == val.c_str() || *end_ptr != L'\0' || parsed == 0 || parsed > 300000) {
+                ::LocalFree(argv);
+                EmitError("Invalid --timeout-ms value: " + WideToUtf8(val));
+                return 2;
+            }
+            timeout_ms = static_cast<uint32_t>(parsed);
+        } else {
+            ::LocalFree(argv);
+            EmitError("Unknown argument: " + WideToUtf8(flag));
+            return 2;
         }
     }
     ::LocalFree(argv);

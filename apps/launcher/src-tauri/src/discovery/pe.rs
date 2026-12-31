@@ -136,7 +136,7 @@ pub fn read_win32_file_version(path: &Path) -> Option<String> {
         return None;
     }
 
-    let info = unsafe { &*(ptr as *const VS_FIXEDFILEINFO) };
+    let info = unsafe { std::ptr::read_unaligned(ptr as *const VS_FIXEDFILEINFO) };
     let major = (info.dwFileVersionMS >> 16) & 0xFFFF;
     let minor = info.dwFileVersionMS & 0xFFFF;
     let build = (info.dwFileVersionLS >> 16) & 0xFFFF;

@@ -112,15 +112,78 @@ pub fn encode_frame(envelope: &IpcEnvelope) -> Result<Vec<u8>, MoLoError> {
     Ok(out)
 }
 
-pub fn decode_envelope_bytes(bytes: &[u8]) -> Result<IpcEnvelope, MoLoError> {
-    let env: IpcEnvelope = serde_json::from_slice(bytes)
-        .map_err(|e| MoLoError::InvalidIpcFrame(format!("malformed IPC JSON: {e}")))?;
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_envelope(env: &IpcEnvelope) -> Result<(), MoLoError> {
     if env.v != IPC_PROTOCOL_VERSION {
         return Err(MoLoError::InvalidIpcFrame(format!(
             "unsupported IPC version {}",
             env.v
         )));
     }
+    match &env.message {
+        IpcMessage::CoreHello(h) => {
+            if h.pid == 0 {
+                return Err(MoLoError::InvalidIpcFrame(
+                    "CoreHello pid must be >= 1".to_string(),
+                ));
+            }
+            if !matches!(
+                h.edition.as_str(),
+                "SteamPCR" | "SteamWW" | "GOG" | "Epic" | "Unknown"
+            ) {
+                return Err(MoLoError::InvalidIpcFrame(format!(
+                    "CoreHello invalid edition: {}",
+                    h.edition
+                )));
+            }
+            if !is_valid_sha256_hex(&h.exe_sha256) {
+                return Err(MoLoError::InvalidIpcFrame(
+                    "CoreHello exe_sha256 must be 64 lowercase hex chars".to_string(),
+                ));
+            }
+            for m in &h.modules {
+                if !matches!(m.status.as_str(), "active" | "disabled" | "failed") {
+                    return Err(MoLoError::InvalidIpcFrame(format!(
+                        "CoreHello invalid module status: {}",
+                        m.status
+                    )));
+                }
+            }
+        }
+        IpcMessage::LogEvent(l) => {
+            if !matches!(l.level.as_str(), "debug" | "info" | "warn" | "error") {
+                return Err(MoLoError::InvalidIpcFrame(format!(
+                    "LogEvent invalid level: {}",
+                    l.level
+                )));
+            }
+        }
+        IpcMessage::Ping(p) => {
+            if p.nonce.is_empty() {
+                return Err(MoLoError::InvalidIpcFrame(
+                    "Ping nonce must be non-empty".to_string(),
+                ));
+            }
+        }
+        IpcMessage::Pong(p) => {
+            if p.nonce.is_empty() {
+                return Err(MoLoError::InvalidIpcFrame(
+                    "Pong nonce must be non-empty".to_string(),
+                ));
+            }
+        }
+        IpcMessage::Heartbeat(_) | IpcMessage::CoreShutdown(_) => {}
+    }
+    Ok(())
+}
+
+pub fn decode_envelope_bytes(bytes: &[u8]) -> Result<IpcEnvelope, MoLoError> {
+    let env: IpcEnvelope = serde_json::from_slice(bytes)
+        .map_err(|e| MoLoError::InvalidIpcFrame(format!("malformed IPC JSON: {e}")))?;
+    validate_envelope(&env)?;
     Ok(env)
 }
 
@@ -214,6 +277,62 @@ mod tests {
         let mut trunc = Cursor::new(trunc_bytes);
         assert!(matches!(
             decode_frame_from_reader(&mut trunc),
+            Err(MoLoError::InvalidIpcFrame(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_ipc_v1_schema_fields() {
+        let bad_pid = IpcEnvelope {
+            v: 1,
+            ts_ms: 100,
+            message: IpcMessage::CoreHello(CoreHelloPayload {
+                pid: 0,
+                core_version: "0.1.0".into(),
+                edition: "SteamPCR".into(),
+                exe_sha256: "a".repeat(64),
+                is_laa_4gb: false,
+                xnvse_active: false,
+                modules: vec![],
+            }),
+        };
+        let bytes = serde_json::to_vec(&bad_pid).expect("ser");
+        assert!(matches!(
+            decode_envelope_bytes(&bytes),
+            Err(MoLoError::InvalidIpcFrame(_))
+        ));
+
+        let bad_hash = IpcEnvelope {
+            v: 1,
+            ts_ms: 100,
+            message: IpcMessage::CoreHello(CoreHelloPayload {
+                pid: 123,
+                core_version: "0.1.0".into(),
+                edition: "SteamPCR".into(),
+                exe_sha256: "not-hex".into(),
+                is_laa_4gb: false,
+                xnvse_active: false,
+                modules: vec![],
+            }),
+        };
+        let bytes2 = serde_json::to_vec(&bad_hash).expect("ser");
+        assert!(matches!(
+            decode_envelope_bytes(&bytes2),
+            Err(MoLoError::InvalidIpcFrame(_))
+        ));
+
+        let bad_level = IpcEnvelope {
+            v: 1,
+            ts_ms: 100,
+            message: IpcMessage::LogEvent(LogEventPayload {
+                level: "verbose".into(),
+                module: "MoLo.Core".into(),
+                message: "hi".into(),
+            }),
+        };
+        let bytes3 = serde_json::to_vec(&bad_level).expect("ser");
+        assert!(matches!(
+            decode_envelope_bytes(&bytes3),
             Err(MoLoError::InvalidIpcFrame(_))
         ));
     }

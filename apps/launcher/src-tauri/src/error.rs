@@ -28,4 +28,7 @@ pub enum MoLoError {
 
     #[error("IPC handshake timed out: {0}")]
     HandshakeTimeout(String),
+
+    #[error("Validation error: {0}")]
+    Validation(String),
 }

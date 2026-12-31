@@ -42,6 +42,9 @@ std::string GetEnvUtf8(const wchar_t* name) {
     }
     std::wstring buf(needed, L'\0');
     const DWORD written = ::GetEnvironmentVariableW(name, buf.data(), needed);
+    if (written == 0 || written >= needed) {
+        return {};
+    }
     buf.resize(written);
     return WideToUtf8(buf);
 }
@@ -67,41 +70,52 @@ uint64_t CurrentUnixMs() noexcept {
         std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
-std::string ComputeFileSha256Hex(const std::wstring& path) {
+Result<std::string> ComputeFileSha256Hex(const std::wstring& path) {
     std::ifstream file(std::filesystem::path(path), std::ios::binary);
     if (!file) {
-        return std::string(64, '0');
+        return Result<std::string>::Failure("failed to open executable for hashing");
     }
 
     BCRYPT_ALG_HANDLE alg = nullptr;
     if (::BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
-        return std::string(64, '0');
+        return Result<std::string>::Failure("BCryptOpenAlgorithmProvider failed");
     }
 
     BCRYPT_HASH_HANDLE hash = nullptr;
     std::string hex(64, '0');
+    bool ok = false;
     if (::BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+        ok = true;
         std::vector<char> chunk(65536);
         while (file) {
             file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
             const auto got = file.gcount();
             if (got > 0) {
-                ::BCryptHashData(
-                    hash, reinterpret_cast<PUCHAR>(chunk.data()), static_cast<ULONG>(got), 0);
+                if (::BCryptHashData(
+                        hash, reinterpret_cast<PUCHAR>(chunk.data()), static_cast<ULONG>(got), 0) !=
+                    0) {
+                    ok = false;
+                    break;
+                }
             }
         }
         unsigned char digest[32]{};
-        if (::BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0) {
+        if (ok && ::BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0) {
             static constexpr char kHex[] = "0123456789abcdef";
             for (size_t i = 0; i < 32; ++i) {
                 hex[i * 2] = kHex[(digest[i] >> 4) & 0xF];
                 hex[i * 2 + 1] = kHex[digest[i] & 0xF];
             }
+        } else {
+            ok = false;
         }
         ::BCryptDestroyHash(hash);
     }
     ::BCryptCloseAlgorithmProvider(alg, 0);
-    return hex;
+    if (!ok) {
+        return Result<std::string>::Failure("SHA-256 hash calculation failed");
+    }
+    return Result<std::string>::Success(std::move(hex));
 }
 
 class FileAndIpcLogger final : public ILogger {
@@ -154,25 +168,31 @@ private:
 
 class HostPatternScanner final : public IPatternScanner {
 public:
-    HostPatternScanner(const uint8_t* base, size_t text_offset, size_t text_size)
-        : base_(base), text_offset_(text_offset), text_size_(text_size) {}
+    HostPatternScanner(
+        const uint8_t* base,
+        size_t text_rva,
+        size_t text_size,
+        size_t image_size)
+        : base_(base), text_rva_(text_rva), text_size_(text_size), image_size_(image_size) {}
 
     std::optional<size_t> FindInText(std::string_view ida_pattern) const override {
-        if (base_ == nullptr || text_size_ == 0) {
+        if (base_ == nullptr || text_size_ == 0 || text_rva_ > image_size_ ||
+            text_size_ > (image_size_ - text_rva_)) {
             return std::nullopt;
         }
         auto parsed = memory::ParsePattern(ida_pattern);
         if (!parsed.Ok()) {
             return std::nullopt;
         }
-        const std::span<const uint8_t> text_span(base_ + text_offset_, text_size_);
+        const std::span<const uint8_t> text_span(base_ + text_rva_, text_size_);
         return memory::FindPattern(text_span, *parsed.value);
     }
 
 private:
     const uint8_t* base_ = nullptr;
-    size_t text_offset_ = 0;
+    size_t text_rva_ = 0;
     size_t text_size_ = 0;
+    size_t image_size_ = 0;
 };
 
 class RuntimeContext final : public CoreContext {
@@ -249,6 +269,7 @@ void CoreRuntime::Run() {
     }
 
     // Fallback to active-session.json when env vars were stripped (e.g. SteamStub relaunch)
+    std::string handshake_warning;
     if (host.pipe_name_utf8.empty() && !host.data_dir_utf8.empty()) {
         const auto hs_path = std::filesystem::path(Utf8ToWide(host.data_dir_utf8)) / L"runtime" /
                              L"active-session.json";
@@ -262,29 +283,41 @@ void CoreRuntime::Run() {
                 host.session_id = parsed.value->session_id;
                 host.pipe_name_utf8 = parsed.value->pipe_name;
                 host.edition = parsed.value->edition;
+            } else {
+                handshake_warning = "Rejected active-session.json: " + parsed.error;
             }
         }
     }
 
     const auto* module_base = reinterpret_cast<const uint8_t*>(::GetModuleHandleW(nullptr));
-    size_t text_off = 0;
+    size_t text_rva = 0;
     size_t text_size = 0;
+    size_t image_size = 0;
     if (module_base != nullptr) {
         // Inspect first 4 KiB header window safely
         auto pe_res = memory::InspectPeBuffer(std::span<const uint8_t>(module_base, 4096u));
         if (pe_res.Ok()) {
             host.is_laa_4gb = pe_res.value->is_laa_4gb;
-            text_off = pe_res.value->text_offset;
+            text_rva = pe_res.value->text_rva;
             text_size = pe_res.value->text_size;
+            image_size = pe_res.value->size_of_image;
         }
     }
 
-    host.exe_sha256 = ComputeFileSha256Hex(Utf8ToWide(host.exe_path_utf8));
+    auto sha_res = ComputeFileSha256Hex(Utf8ToWide(host.exe_path_utf8));
+    host.exe_sha256 = sha_res.Ok() ? *sha_res.value : std::string(64, '0');
     host.xnvse_active = (::GetModuleHandleW(L"nvse_1_4.dll") != nullptr);
 
     ipc::NamedPipeClient ipc_client;
     FileAndIpcLogger logger(host.data_dir_utf8, ipc_client);
-    HostPatternScanner scanner(module_base, text_off, text_size);
+    HostPatternScanner scanner(module_base, text_rva, text_size, image_size);
+
+    if (!handshake_warning.empty()) {
+        logger.Log("warn", "MoLo.Core", handshake_warning);
+    }
+    if (!sha_res.Ok()) {
+        logger.Log("warn", "MoLo.Core", "Executable SHA-256 fallback used: " + sha_res.error);
+    }
 
     logger.Log("info", "MoLo.Core",
                "Initialized inside PID " + std::to_string(host.pid) + " (" + host.edition + ")");

@@ -71,7 +71,7 @@ TEST_CASE("InspectPeBuffer extracts LAA flag, timestamp, image size, and .text",
     CHECK(r1.value->timestamp == 0x4E1B2C3Du);
     CHECK(r1.value->size_of_image == 0x00020000u);
     CHECK_FALSE(r1.value->is_laa_4gb);
-    CHECK(r1.value->text_offset == 0x00001000u);
+    CHECK(r1.value->text_rva == 0x00001000u);
     CHECK(r1.value->text_size == 0x00004000u);
 
     const auto pe_laa = BuildSyntheticPe32(true);

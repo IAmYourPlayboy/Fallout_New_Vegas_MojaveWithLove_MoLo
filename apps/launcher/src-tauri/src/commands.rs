@@ -7,7 +7,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::config::{default_data_dir, load_config, save_config};
+use crate::config::{
+    default_data_dir, load_config, normalize_windows_path_key, save_config,
+    validate_social_profile, SocialProfileConfig,
+};
 use crate::discovery::{discover_all, inspect_installation, GameInstallation};
 use crate::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent, PipeSessionHandle};
 use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
@@ -45,6 +48,7 @@ pub struct AppState {
     pub guard: Arc<Mutex<LaunchGuard>>,
     pub snapshot: Arc<Mutex<BridgeSnapshot>>,
     pub active_pipe: Arc<Mutex<Option<Arc<PipeSessionHandle>>>>,
+    pub installations_cache: Arc<Mutex<Vec<GameInstallation>>>,
 }
 
 impl AppState {
@@ -54,6 +58,7 @@ impl AppState {
             guard: Arc::new(Mutex::new(LaunchGuard::new())),
             snapshot: Arc::new(Mutex::new(BridgeSnapshot::default())),
             active_pipe: Arc::new(Mutex::new(None)),
+            installations_cache: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -65,39 +70,70 @@ impl Default for AppState {
 }
 
 #[tauri::command]
-pub fn discover_installations(state: State<'_, AppState>) -> Result<Vec<GameInstallation>, String> {
+pub async fn discover_installations(
+    state: State<'_, AppState>,
+) -> Result<Vec<GameInstallation>, String> {
     let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    Ok(discover_all(&cfg.custom_paths))
+    let found = discover_all(&cfg.custom_paths);
+    let mut cache = state.installations_cache.lock().await;
+    *cache = found.clone();
+    Ok(found)
 }
 
 #[tauri::command]
-pub fn add_custom_installation(
+pub async fn add_custom_installation(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<GameInstallation, String> {
-    let pb = PathBuf::from(&path);
+    let normalized_display = path.trim().trim_end_matches(['\\', '/']).to_string();
+    let pb = PathBuf::from(&normalized_display);
     let inst = inspect_installation(&pb, None).map_err(|e| e.to_string())?;
     let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    let lower = path.to_lowercase();
+    let target_key = normalize_windows_path_key(&normalized_display);
     if !cfg
         .custom_paths
         .iter()
-        .any(|p| p.to_string_lossy().to_lowercase() == lower)
+        .any(|p| normalize_windows_path_key(&p.to_string_lossy()) == target_key)
     {
         cfg.custom_paths.push(pb);
         save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
     }
+    let refreshed = discover_all(&cfg.custom_paths);
+    *state.installations_cache.lock().await = refreshed;
     Ok(inst)
 }
 
 #[tauri::command]
-pub fn remove_custom_installation(path: String, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn remove_custom_installation(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    let lower = path.to_lowercase();
+    let target_key = normalize_windows_path_key(&path);
     cfg.custom_paths
-        .retain(|p| p.to_string_lossy().to_lowercase() != lower);
+        .retain(|p| normalize_windows_path_key(&p.to_string_lossy()) != target_key);
     save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
+    let refreshed = discover_all(&cfg.custom_paths);
+    *state.installations_cache.lock().await = refreshed;
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_social_profile(state: State<'_, AppState>) -> Result<SocialProfileConfig, String> {
+    let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+    Ok(cfg.social)
+}
+
+#[tauri::command]
+pub fn save_social_profile(
+    profile: SocialProfileConfig,
+    state: State<'_, AppState>,
+) -> Result<SocialProfileConfig, String> {
+    let validated = validate_social_profile(&profile).map_err(|e| e.to_string())?;
+    let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+    cfg.social = validated.clone();
+    save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
+    Ok(validated)
 }
 
 #[tauri::command]
@@ -136,12 +172,22 @@ pub async fn launch_game(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LaunchResult, String> {
-    let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    let installations = discover_all(&cfg.custom_paths);
-    let inst = installations
-        .into_iter()
-        .find(|i| i.id == installation_id)
-        .ok_or_else(|| format!("Установка {installation_id} не найдена"))?;
+    let inst = {
+        let cached = state.installations_cache.lock().await;
+        cached.iter().find(|i| i.id == installation_id).cloned()
+    };
+    let inst = match inst {
+        Some(found) => found,
+        None => {
+            let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+            let installations = discover_all(&cfg.custom_paths);
+            *state.installations_cache.lock().await = installations.clone();
+            installations
+                .into_iter()
+                .find(|i| i.id == installation_id)
+                .ok_or_else(|| format!("Установка {installation_id} не найдена"))?
+        }
+    };
 
     if inst
         .health_checks
@@ -329,9 +375,9 @@ pub async fn launch_game(
                         {
                             let mut snap = snap_arc.lock().await;
                             if snap.logs.len() >= MAX_STORED_LOGS {
-                                snap.logs.remove(0);
+                                snap.logs.pop_front();
                             }
-                            snap.logs.push(log_ev.clone());
+                            snap.logs.push_back(log_ev.clone());
                         }
                         let _ = app_clone.emit("bridge:log", &log_ev);
                     }
@@ -403,6 +449,12 @@ pub async fn launch_game(
 
 #[tauri::command]
 pub async fn ping_engine(app: AppHandle, state: State<'_, AppState>) -> Result<PingResult, String> {
+    {
+        let guard = state.guard.lock().await;
+        if guard.state != BridgeConnectionState::Connected {
+            return Err("Движок не подключён".to_string());
+        }
+    }
     let pipe = {
         let guard = state.active_pipe.lock().await;
         guard.clone()

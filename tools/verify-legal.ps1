@@ -11,12 +11,12 @@ if (-not $repoRoot) {
     exit 1
 }
 
-$tracked = @(git -C $repoRoot ls-files)
-$staged = @(git -C $repoRoot diff --cached --name-only)
+$tracked = @(git -C $repoRoot -c core.quotepath=false ls-files)
+$staged = @(git -C $repoRoot -c core.quotepath=false diff --cached --name-only)
 $allPaths = @($tracked + $staged + $ExtraPaths) | Where-Object { $_ -and $_.Trim().Length -gt 0 } | Sort-Object -Unique
 
 $bannedPatterns = @(
-    '\.(esm|esp|bsa|bik)$',
+    '\.(esm|esp|bsa|bik|nif|dds|lip|egm|tri|ogg|mp3|wav)$',
     '(^|[\\/])FalloutNV\.exe$',
     '(^|[\\/])FalloutNVLauncher\.exe$'
 )

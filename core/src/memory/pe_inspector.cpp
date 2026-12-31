@@ -82,7 +82,7 @@ Result<PeSummary> InspectPeBuffer(std::span<const uint8_t> bytes) {
             const uint32_t virtual_size = ReadU32LE(bytes, sec + 8u);
             const uint32_t virtual_addr = ReadU32LE(bytes, sec + 12u);
             const uint32_t raw_size = ReadU32LE(bytes, sec + 16u);
-            summary.text_offset = virtual_addr;
+            summary.text_rva = virtual_addr;
             summary.text_size = virtual_size != 0u ? virtual_size : raw_size;
             break;
         }

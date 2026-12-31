@@ -21,7 +21,16 @@ bool NamedPipeClient::Connect(std::string_view pipe_name_utf8, uint32_t timeout_
     if (pipe_name_utf8.empty()) {
         return false;
     }
+    if (!stop_event_.Valid() || !read_event_.Valid() || !write_event_.Valid()) {
+        return false;
+    }
+    if (reader_thread_.joinable() || IsConnected()) {
+        return false;
+    }
     const std::wstring wpipe = Utf8ToWide(pipe_name_utf8);
+    if (wpipe.empty()) {
+        return false;
+    }
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 

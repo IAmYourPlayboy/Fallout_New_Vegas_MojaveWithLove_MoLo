@@ -86,6 +86,7 @@ pub fn spawn_named_pipe_server(
 ) -> Result<PipeSessionHandle, MoLoError> {
     let server = ServerOptions::new()
         .first_pipe_instance(true)
+        .reject_remote_clients(true)
         .pipe_mode(PipeMode::Byte)
         .create(&pipe_name)?;
 

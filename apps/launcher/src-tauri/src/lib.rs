@@ -16,6 +16,8 @@ pub fn run() {
             commands::discover_installations,
             commands::add_custom_installation,
             commands::remove_custom_installation,
+            commands::get_social_profile,
+            commands::save_social_profile,
             commands::get_bridge_state,
             commands::launch_game,
             commands::ping_engine,

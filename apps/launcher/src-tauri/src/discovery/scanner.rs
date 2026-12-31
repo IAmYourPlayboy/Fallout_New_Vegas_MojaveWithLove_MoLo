@@ -150,10 +150,10 @@ fn resolve_edition(
     if lower_path.contains("enplczru") {
         return (Edition::SteamPCR, Some(22490));
     }
-    if root.join("goggame-1454587428.info").exists() || lower_path.contains("gog") {
+    if root.join("goggame-1454587428.info").exists() {
         return (Edition::GOG, None);
     }
-    if root.join("EOSSDK-Win32-Shipping.dll").exists() || lower_path.contains("epic") {
+    if root.join("EOSSDK-Win32-Shipping.dll").exists() {
         return (Edition::Epic, None);
     }
     if root.join("steam_api.dll").exists() {
@@ -269,13 +269,37 @@ fn scan_data_plugins(root: &Path) -> (Capabilities, Vec<HealthCheck>) {
     )
 }
 
+#[cfg(windows)]
+pub fn resolve_documents_dir() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    unsafe {
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) {
+            let s = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            if let Some(path_str) = s {
+                if !path_str.is_empty() {
+                    return Some(PathBuf::from(path_str));
+                }
+            }
+        }
+    }
+    std::env::var("USERPROFILE")
+        .ok()
+        .map(|p| PathBuf::from(p).join("Documents"))
+}
+
+#[cfg(not(windows))]
+pub fn resolve_documents_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(|p| PathBuf::from(p).join("Documents"))
+}
+
 fn check_user_ini_exists() -> bool {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let ini = PathBuf::from(profile)
-            .join("Documents")
-            .join("My Games")
-            .join("FalloutNV")
-            .join("Fallout.ini");
+    if let Some(docs) = resolve_documents_dir() {
+        let ini = docs.join("My Games").join("FalloutNV").join("Fallout.ini");
         return ini.is_file();
     }
     true

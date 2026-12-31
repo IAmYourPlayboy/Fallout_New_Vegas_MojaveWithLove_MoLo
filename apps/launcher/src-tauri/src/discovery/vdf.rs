@@ -44,6 +44,7 @@ fn extract_quoted_pair(line: &str) -> Option<(String, String)> {
 }
 
 pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut libs = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -61,6 +62,7 @@ pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
 }
 
 pub fn parse_appmanifest_installdir(content: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     for line in content.lines() {
         if let Some((key, val)) = extract_quoted_pair(line.trim()) {
             if key.eq_ignore_ascii_case("installdir") && !val.is_empty() {
@@ -72,6 +74,9 @@ pub fn parse_appmanifest_installdir(content: &str) -> Option<String> {
 }
 
 pub fn parse_epic_manifest_install_location(json_content: &str) -> Option<PathBuf> {
+    let json_content = json_content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(json_content);
     let doc: Value = serde_json::from_str(json_content).ok()?;
     let display = doc.get("DisplayName")?.as_str()?;
     let lower = display.to_ascii_lowercase();
@@ -162,5 +167,14 @@ mod tests {
             "InstallLocation": "D:\\EpicGames\\RocketLeague"
         }"#;
         assert_eq!(parse_epic_manifest_install_location(epic_other), None);
+    }
+
+    #[test]
+    fn parses_epic_manifest_with_utf8_bom() {
+        let with_bom = "\u{feff}{\"DisplayName\":\"Fallout: New Vegas\",\"InstallLocation\":\"D:\\\\Epic\\\\FNV\"}";
+        assert_eq!(
+            parse_epic_manifest_install_location(with_bom),
+            Some(PathBuf::from(r"D:\Epic\FNV"))
+        );
     }
 }

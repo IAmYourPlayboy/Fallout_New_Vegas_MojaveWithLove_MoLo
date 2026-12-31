@@ -133,7 +133,7 @@ void CoreHeartbeatModule::HandleIncomingMessage(std::string_view raw_json) {
     }
     try {
         const auto doc = nlohmann::json::parse(raw_json);
-        if (!doc.is_object() || doc.value("type", "") != "Ping") {
+        if (!doc.is_object() || doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
             return;
         }
         const auto& p = doc.at("payload");
