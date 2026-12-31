@@ -4,7 +4,7 @@
 >
 > **Account Rotation Handoff Note (READ FIRST):** This plan is written for a fresh Carbon/Neon session that has NO prior conversation memory. Before touching code, read `GEMINI.md`, `docs/HANDOFF.md`, and `docs/superpowers/specs/2026-12-31-molo-v02-launcher-suite-design.md`. Create a feature branch `feat/v0.2-launcher-suite` from `main` (`56ee218` or latest `main` after docs commit) — never implement directly on `main`.
 
-**Goal:** Elevate `molo-launcher.exe` into a complete, crisp 2015–2018 engineer-built desktop utility (custom frameless window, 5-view navigation, isolated profiles with real `molo.config.json` plumbing into `MoLo.Core.dll`, safe backup-protected `Fallout.ini`/`FalloutPrefs.ini` editor, read-only plugins/load-order inspector, enhanced live log console & Ping telemetry) while closing every deferred minor from the `v0.1` code review and keeping presentation cleanly decoupled for a future `poehali.dev` visual skin.
+**Goal:** Elevate `molo-launcher.exe` into a clean, modern, human-crafted (anti-AI-slop) desktop launcher suite (custom frameless window, 6-view navigation including offline-ready «Сообщники» & toggleable Global Chat dock with zero networking in `v0.2`, isolated profiles with real `molo.config.json` plumbing into `MoLo.Core.dll`, safe backup-protected `Fallout.ini`/`FalloutPrefs.ini` editor, read-only plugins/load-order inspector, enhanced live log console & Ping telemetry) while closing every deferred minor from the `v0.1` code review and keeping presentation cleanly decoupled for a future `poehali.dev` visual skin.
 
 **Architecture:** Extends the verified `v0.1` monorepo (`Tauri v2` Rust backend + `React 19` strict TypeScript frontend + `C++20 x86` `MoLo.Core.dll` & `molo-bootstrap-x86.exe`). Rust owns profiles (`profiles.json`), safe INI parsing/backups (`FOLDERID_Documents` + `%LOCALAPPDATA%\MojaveWithLove\backups\ini`), read-only plugin inspection (`plugins.txt` + `Data/`), installation caching, and hardened IPC. C++ adds `CoreConfig` (`molo.config.json`) filtering logs and module attach toggles. React strictly separates headless hooks (`src/hooks/`) from semantic 2015–2018 utility views (`src/views/`) and a single token stylesheet (`src/styles/theme.css`).
 
@@ -47,8 +47,8 @@ The five input classes or failure modes most likely to bite a real user in `v0.2
 - C++ Runtime Config (Task 2): `core/include/molo/core_config.hpp`, `core/src/core_config.cpp`, `core/include/molo/module.hpp`, `core/src/module_host.cpp`, `core/src/core_runtime.cpp`, `core/include/molo/session_handshake.hpp`, `core/src/session_handshake.cpp`, `core/tests/test_core_config.cpp`
 - Rust Profile Manager & Runtime Config Plumbing (Task 3): `apps/launcher/src-tauri/src/profiles.rs`, `apps/launcher/src-tauri/src/commands.rs`, `apps/launcher/src-tauri/src/launcher/bootstrap.rs`, `apps/launcher/src-tauri/src/lib.rs`
 - Rust Safe INI Editor & Plugins Inspector (Task 4): `apps/launcher/src-tauri/Cargo.toml`, `apps/launcher/src-tauri/src/ini.rs`, `apps/launcher/src-tauri/src/discovery/plugins.rs`, `apps/launcher/src-tauri/src/discovery/mod.rs`, `apps/launcher/src-tauri/src/commands.rs`, `apps/launcher/src-tauri/src/lib.rs`
-- Frameless Shell, Headless Hooks & API Layer (Task 5): `apps/launcher/src-tauri/tauri.conf.json`, `apps/launcher/src-tauri/capabilities/default.json`, `apps/launcher/src/api/tauri.ts`, `apps/launcher/src/i18n/ru.ts`, `apps/launcher/src/hooks/useMoLoBridge.ts`, `apps/launcher/src/hooks/useProfiles.ts`, `apps/launcher/src/hooks/useIniSettings.ts`, `apps/launcher/src/hooks/usePlugins.ts`, `apps/launcher/src/styles/theme.css`
-- 5-View Engineer Utility UI & Tests (Task 6): `apps/launcher/src/components/TitleBar.tsx`, `apps/launcher/src/components/Sidebar.tsx`, `apps/launcher/src/views/HomeView.tsx`, `apps/launcher/src/views/ProfilesView.tsx`, `apps/launcher/src/views/IniSettingsView.tsx`, `apps/launcher/src/views/PluginsView.tsx`, `apps/launcher/src/views/DiagnosticsView.tsx`, `apps/launcher/src/App.tsx`, `apps/launcher/src/main.tsx`, `apps/launcher/src/__tests__/App.test.tsx`, `apps/launcher/src/__tests__/Views.test.tsx`
+- Frameless Shell, Headless Hooks & API Layer (Task 5): `apps/launcher/src-tauri/tauri.conf.json`, `apps/launcher/src-tauri/capabilities/default.json`, `apps/launcher/src/api/tauri.ts`, `apps/launcher/src/i18n/ru.ts`, `apps/launcher/src/hooks/useMoLoBridge.ts`, `apps/launcher/src/hooks/useProfiles.ts`, `apps/launcher/src/hooks/useIniSettings.ts`, `apps/launcher/src/hooks/usePlugins.ts`, `apps/launcher/src/hooks/useSocialPreview.ts`, `apps/launcher/src/styles/theme.css`
+- 6-View Modern Desktop UI, Offline Сообщники/Chat & Tests (Task 6): `apps/launcher/src/components/TitleBar.tsx`, `apps/launcher/src/components/Sidebar.tsx`, `apps/launcher/src/components/GlobalChatDock.tsx`, `apps/launcher/src/views/HomeView.tsx`, `apps/launcher/src/views/ProfilesView.tsx`, `apps/launcher/src/views/IniSettingsView.tsx`, `apps/launcher/src/views/PluginsView.tsx`, `apps/launcher/src/views/CompanionsView.tsx`, `apps/launcher/src/views/DiagnosticsView.tsx`, `apps/launcher/src/App.tsx`, `apps/launcher/src/main.tsx`, `apps/launcher/src/__tests__/App.test.tsx`, `apps/launcher/src/__tests__/Views.test.tsx`
 - Build Pipeline, Live Verification & Handoff (Task 7): `tools/build.ps1`, `tools/build-v01.ps1`, `apps/launcher/src-tauri/tests/live_pcr_smoke.rs`, `docs/HANDOFF.md`, `GEMINI.md`
 
 ---
@@ -70,6 +70,7 @@ The five input classes or failure modes most likely to bite a real user in `v0.2
 - Produces:
   - `molo::memory::PeSummary::text_rva` (replaces `text_offset`)
   - `config::atomic_write_string(path: &Path, content: &str) -> Result<(), MoLoError>` (reused by Tasks 3 & 4)
+  - `config::SocialProfileConfig { callsign: String, share_game_activity: bool }` + Tauri commands `get_social_profile`, `save_social_profile`
   - `discovery::scanner::resolve_documents_dir() -> Option<PathBuf>` (uses `SHGetKnownFolderPath(FOLDERID_Documents)`, reused by Task 4 `ini.rs`)
   - Cached installations inside `commands::AppState` (`installations_cache: Arc<Mutex<Vec<GameInstallation>>>`) refreshed on `discover_installations` / `add_custom_installation` / `remove_custom_installation`
 
@@ -284,22 +285,23 @@ git commit -m "feat(launcher): add backup-protected Fallout INI editor and read-
 
 ---
 
-### Task 5: Frameless Desktop Shell, Headless Hooks & Decoupled Theme Tokens (`apps/launcher/`)
+### Task 5: Frameless Desktop Shell, Headless Hooks & Decoupled Modern Theme Tokens (`apps/launcher/`)
 
 **Files:**
 - Modify: `apps/launcher/src-tauri/tauri.conf.json` (`"decorations": false`, `"width": 1180`, `"height": 740`)
 - Modify: `apps/launcher/src-tauri/capabilities/default.json` (add `core:window:allow-minimize`, `core:window:allow-toggle-maximize`, `core:window:allow-close`, `core:window:allow-start-dragging`)
-- Modify: `apps/launcher/src/api/tauri.ts` (typed wrappers for profiles, INI, backups, plugins, window minimize/maximize/close)
-- Modify: `apps/launcher/src/i18n/ru.ts` (complete Russian dictionary for all 5 views — zero Russian strings left outside `ru.ts`!)
+- Modify: `apps/launcher/src/api/tauri.ts` (typed wrappers for profiles, social profile, INI, backups, plugins, window minimize/maximize/close)
+- Modify: `apps/launcher/src/i18n/ru.ts` (complete Russian dictionary for all 6 views + Global Chat dock — zero Russian strings left outside `ru.ts`!)
 - Modify: `apps/launcher/src/hooks/useMoLoBridge.ts` (track last 10 Ping RTT samples + avg/min/max + clear logs + `launchSelected(profileId)` + zero hardcoded Russian strings)
 - Create: `apps/launcher/src/hooks/useProfiles.ts`
 - Create: `apps/launcher/src/hooks/useIniSettings.ts`
 - Create: `apps/launcher/src/hooks/usePlugins.ts`
-- Create: `apps/launcher/src/styles/theme.css` (2015–2018 crisp graphite + amber engineer utility stylesheet; remove unused flashy glow bloat while keeping semantic classes easy to reskin via `poehali.dev`)
+- Create: `apps/launcher/src/hooks/useSocialPreview.ts` (offline-only `seq`-cursor chat preview + persisted `callsign`/`share_game_activity` + live local status derived from `useMoLoBridge`, zero network calls/timers)
+- Create: `apps/launcher/src/styles/theme.css` (clean modern understated human-crafted dark theme — anti-AI-slop, semantic CSS variables ready to swap via `poehali.dev`)
 
 **Interfaces:**
 - Consumes: All Rust commands from Tasks 1, 3, 4.
-- Produces: Clean typed headless hooks (`useMoLoBridge`, `useProfiles`, `useIniSettings`, `usePlugins`) and `theme.css` consumed by Task 6 views.
+- Produces: Clean typed headless hooks (`useMoLoBridge`, `useProfiles`, `useIniSettings`, `usePlugins`, `useSocialPreview`) and `theme.css` consumed by Task 6 views.
 
 - [ ] **Step 1: Update Tauri window config & capabilities and verify Rust builds cleanly**
 
@@ -324,15 +326,17 @@ git commit -m "feat(ui): configure frameless window shell, headless domain hooks
 
 ---
 
-### Task 6: 5-View Engineer Utility Desktop UI & Full Vitest Coverage
+### Task 6: 6-View Modern Desktop UI, Offline «Сообщники» & Global Chat Dock + Full Vitest Coverage
 
 **Files:**
 - Create: `apps/launcher/src/components/TitleBar.tsx`
 - Create: `apps/launcher/src/components/Sidebar.tsx`
+- Create: `apps/launcher/src/components/GlobalChatDock.tsx`
 - Create: `apps/launcher/src/views/HomeView.tsx`
 - Create: `apps/launcher/src/views/ProfilesView.tsx`
 - Create: `apps/launcher/src/views/IniSettingsView.tsx`
 - Create: `apps/launcher/src/views/PluginsView.tsx`
+- Create: `apps/launcher/src/views/CompanionsView.tsx`
 - Create: `apps/launcher/src/views/DiagnosticsView.tsx`
 - Modify: `apps/launcher/src/App.tsx`, `apps/launcher/src/main.tsx`
 - Modify: `apps/launcher/src/__tests__/App.test.tsx`
@@ -340,15 +344,16 @@ git commit -m "feat(ui): configure frameless window shell, headless domain hooks
 
 **Interfaces:**
 - Consumes: Headless hooks & `src/i18n/ru.ts` & `src/styles/theme.css` (Task 5).
-- Produces: Complete 5-view frameless engineer desktop app ready for standalone use and future `poehali.dev` restyling.
+- Produces: Complete 6-view frameless modern desktop app + toggleable Global Chat dock ready for standalone use and future `poehali.dev` restyling.
 
 - [ ] **Step 1: Write failing Vitest tests in `src/__tests__/Views.test.tsx`**
 
 Must pin Review Focus #5 and all new views:
-- Switching across all 5 sidebar views (`Главная` → `Профили` → `Настройки игры` → `Плагины и данные` → `Диагностика и логи`) while `bridge:hello` + `bridge:heartbeat` + `bridge:log` arrive preserves live PID, Heartbeat count, and log entries without dropping state!
+- Switching across all 6 sidebar views (`Главная` → `Профили` → `Настройки игры` → `Плагины и данные` → `Сообщники` → `Диагностика и логи`) while `bridge:hello` + `bridge:heartbeat` + `bridge:log` arrive preserves live PID, Heartbeat count, and log entries without dropping state!
 - `ProfilesView`: renders active profile, creates a new profile with Cyrillic name, toggles `CoreHeartbeat` / log level, disables delete when only 1 profile exists.
 - `IniSettingsView`: displays current resolution/FOV/mouse-accel/skip-intro toggles, saves settings, lists backups, and triggers restore.
 - `PluginsView`: renders dense table with `FalloutNV.esm`, `FalloutNV_lang.esp`, active/inactive badges, plus custom installation removal button (`removeCustomInstallation`).
+- `CompanionsView` + `GlobalChatDock`: saves callsign, reflects live local status (`В лаунчере` → `В Мохаве · Steam PCR · PID 7744`), shows honest offline status without fake bots, and posts local preview messages with monotonic `seq` cursor and 280-char limit.
 - `DiagnosticsView`: search filter + level filter + auto-scroll toggle + clear logs + Ping RTT average display.
 
 - [ ] **Step 2: Run `npm --prefix apps/launcher test` to verify RED**

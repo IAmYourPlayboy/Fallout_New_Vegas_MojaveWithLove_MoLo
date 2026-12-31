@@ -11,9 +11,9 @@
 
 Before building heavy engine-level milestones (M1 QoL hooks, M2 Atmospheric Renderer, M3 Voice/Anim/Face, M4 Vehicles, M5 Scenario Tree), `v0.2` turns `molo-launcher.exe` into a genuinely capable, rock-solid **desktop engineering utility** that feels great to use every day — and prepares a clean visual seam for an external UI skinning pass later (the user plans to restyle visuals via `poehali.dev`).
 
-### Visual & UX Philosophy ("2015–2018 Engineer-Built Utility")
-- **Vibe:** Mod Organizer 2 / Steam 2016 / RivaTuner / classic desktop utilities crafted by systems engineers — crisp, fast, functional, zero flashy SaaS bloat or oversized decorative gradients.
-- **Palette & Geometry:** Flat dark graphite surfaces (`#131518`, `#1a1d22`, `#22262d`), crisp `1px` structural borders (`#2d333d`), high-contrast functional amber (`#e09f3e`) & signal green (`#3fb950`) status accents, compact spacing (`12–14px` base font, tabular monospace numbers, dense tables and toolbars).
+### Visual & UX Philosophy ("Clean Modern Hand-Crafted Desktop Utility — Zero AI-Slop")
+- **Vibe:** Clean, contemporary, human-crafted desktop software — NOT dated 2016 retro, and NOT generic neural-network neon/purple-cyan gradients, heavy glassmorphism blur soup, or decorative SaaS bloat.
+- **Palette & Geometry:** Calm modern zinc/slate dark surfaces (`#111214`, `#17191c`, `#1e2025`), crisp `1px` hairline borders (`#2a2d34`), restrained warm amber primary accent (`#e5a034`) + semantic emerald (`#3fb950`) / crimson (`#ef5350`) status indicators, clean `6px–8px` radii, crisp sans-serif (`Segoe UI Variable` / `Inter` / `Segoe UI`) + monospace (`Cascadia Code` / `JetBrains Mono`) for hashes, logs, and telemetry.
 - **Strict Decoupling for `poehali.dev` Skinning:** All business logic, Tauri invocations, IPC subscriptions, and state management MUST remain isolated in `src/api/tauri.ts` and headless hooks (`src/hooks/use*.ts`), while all styling tokens live in a single semantic stylesheet (`src/styles/theme.css`). Presentational view components receive plain typed props so the entire visual layer can later be swapped or restyled without touching Rust, C++, or state hooks.
 
 ---
@@ -28,12 +28,14 @@ Before building heavy engine-level milestones (M1 QoL hooks, M2 Atmospheric Rend
 
 ### 2.2 `v0.2` Goals
 1. **Hardening & Zero Tech Debt (Close ALL `v0.1` Review Minors):** Eliminate every deferred minor across C++ `core/`, Rust `src-tauri/`, `tools/verify-legal.ps1`, and React/TS `src/`.
-2. **Custom Frameless Desktop Shell & 5-View Navigation:** Custom 36px native-feeling titlebar (`decorations: false` + drag region + minimize/maximize/close) and fixed 200px left navigation rail switching cleanly between:
+2. **Custom Frameless Desktop Shell & 6-View Navigation + Offline Social Seam:** Custom 38px native-feeling titlebar (`decorations: false` + drag region + Global Chat toggle + minimize/maximize/close) and fixed 210px left navigation rail switching cleanly between:
    - `Главная` (Overview & Quick Launch)
    - `Профили` (Isolated `MoLo` Profiles CRUD + Launch Config)
    - `Настройки игры` (Safe `Fallout.ini` / `FalloutPrefs.ini` Editor with automatic timestamped backup & 1-click restore)
    - `Плагины и данные` (Dense `.esm`/`.esp` table + `plugins.txt` active state + Installation Manager with custom folder removal)
-   - `Диагностика и логи` (Full-height live log console with search/auto-scroll/export/clear, Ping RTT history stats, and `MoLo.Core` runtime module controls)
+   - `Сообщники` (Offline-ready presence & community hub: persisted `callsign` + `share_game_activity`, live local status synced with `MoLo.Core` bridge, honest offline state with zero fake bots and zero network sockets, plus integrated Global Chat panel)
+   - `Диагностика и логи` (Full-height live log console with search/auto-scroll/clear, Ping RTT history stats, and `MoLo.Core` runtime module controls)
+   - Plus a toggleable **Глобальный чат** dock (`GlobalChatDock.tsx`) accessible across views, backed by a `seq`-cursor local preview contract (`useSocialPreview.ts`) with ZERO network sockets/HTTP/WS dependencies in `v0.2`.
 3. **Real Runtime Config Plumbing (`Launcher → MoLo.Core.dll`):** Per-profile `molo.config.json` (log level + per-module enabled map) passed to `MoLo.Core.dll` via `MOLO_CONFIG_PATH` env var + `active-session.json` and actually enforced inside `CoreRuntime` / `ModuleHost`!
 
 ### 2.3 Non-Goals for `v0.2`
@@ -107,15 +109,18 @@ Before building heavy engine-level milestones (M1 QoL hooks, M2 Atmospheric Rend
 - Reads `%LOCALAPPDATA%\FalloutNV\plugins.txt` (if present) and cross-references with all `.esm` / `.esp` files in `<install_path>\Data\`.
 - Returns structured `PluginEntry` rows (`filename`, `size_bytes`, `is_master`, `is_active`, `is_pcr_lang`, `dlc_tag`, `load_order_index`) — strictly read-only in `v0.2` (zero writes to `plugins.txt` or `Data/`).
 
-### 3.6 Frameless Desktop Shell & 5-View UI (`apps/launcher/src/`)
+### 3.6 Frameless Desktop Shell, 6-View UI & Offline Social Seam (`apps/launcher/src/`)
 - `tauri.conf.json`: `"decorations": false`, `"width": 1180`, `"height": 740`, `"minWidth": 960`, `"minHeight": 620`.
 - `capabilities/default.json`: add `core:window:allow-minimize`, `core:window:allow-toggle-maximize`, `core:window:allow-close`, `core:window:allow-start-dragging`.
+- Local social identity persisted atomically inside `config.json` (`SocialProfileConfig { callsign: String, share_game_activity: bool }`, commands `get_social_profile` & `save_social_profile`, validated 2–24 chars).
+- Zero network sockets, zero HTTP/WS crates, zero background timers, and zero fake bots in `v0.2`. The network relay architecture is reviewed separately by the Adversarial Network Architect (`docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md`) for `v0.3`.
 - Clean modular structure:
-  - `src/styles/theme.css` — 2015–2018 flat graphite + amber engineer utility tokens (easy to replace wholesale with `poehali.dev` output).
-  - `src/components/TitleBar.tsx` — custom 36px frameless header (`data-tauri-drag-region`) + window controls.
-  - `src/components/Sidebar.tsx` — 200px left nav rail (`Главная`, `Профили`, `Настройки игры`, `Плагины и данные`, `Диагностика и логи`) + live connection indicator footer.
-  - `src/views/HomeView.tsx`, `ProfilesView.tsx`, `IniSettingsView.tsx`, `PluginsView.tsx`, `DiagnosticsView.tsx`.
-  - Headless hooks: `src/hooks/useMoLoBridge.ts`, `useProfiles.ts`, `useIniSettings.ts`, `usePlugins.ts`.
+  - `src/styles/theme.css` — clean modern understated dark tokens (easy to replace wholesale with `poehali.dev` output).
+  - `src/components/TitleBar.tsx` — custom frameless header (`data-tauri-drag-region`) + Global Chat dock toggle + window controls.
+  - `src/components/Sidebar.tsx` — left nav rail (`Главная`, `Профили`, `Настройки игры`, `Плагины и данные`, `Сообщники`, `Диагностика и логи`) + live connection indicator footer.
+  - `src/components/GlobalChatDock.tsx` — collapsible Global Chat drawer using monotonic `seq` cursor local preview buffer (280-char limit, clearable, honest offline badge).
+  - `src/views/HomeView.tsx`, `ProfilesView.tsx`, `IniSettingsView.tsx`, `PluginsView.tsx`, `CompanionsView.tsx`, `DiagnosticsView.tsx`.
+  - Headless hooks: `src/hooks/useMoLoBridge.ts`, `useProfiles.ts`, `useIniSettings.ts`, `usePlugins.ts`, `useSocialPreview.ts`.
 
 ---
 
