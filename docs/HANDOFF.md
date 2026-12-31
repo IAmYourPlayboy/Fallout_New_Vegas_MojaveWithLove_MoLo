@@ -8,7 +8,7 @@
 - **Completed:**
   - `M0 — v0.1 Foundation Platform` (merged to `main` & live-verified on Steam FNV PCR `22490`)
   - `M0.2 — v0.2 Engineering Launcher Suite` (implemented, hardened, built with `VERIFIED_NO_CFG_DEV`, and live-verified with real `molo.config.json` plumbing on Steam FNV PCR `22490` — `601/601` files unchanged!)
-- **Next Active Milestone:** **`v0.3` Social Network Backend (Global Chat + «Сообщники»)** or **`M2` Atmospheric Renderer** — adversarial network architecture blueprint for `v0.3` is already ready at `docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md`.
+- **Next Active Milestone:** **`v0.3` Social Network Backend (Global Chat + «Сообщники»)** or **`M2` Atmospheric Renderer** — adversarial network audit at `docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md` and full structural netcode master plan at `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md`.
 
 ## What Shipped in `v0.2`
 - **Hardening Pass (all `v0.1` review minors resolved):** Extended `tools/verify-legal.ps1` (`.nif/.dds/.lip/.egm/.tri/.ogg/.mp3/.wav`, `FalloutNVLauncher.exe`, `core.quotepath=false`), pinned CMake `FetchContent` SHA-256 `URL_HASH`, `PeSummary::text_rva` bounds checks, restrictive Tauri CSP, `.reject_remote_clients(true)` Named Pipe, strict IPC v1 validation, `SHGetKnownFolderPath(FOLDERID_Documents)`, atomic file writes (`MoveFileExW`), and persisted `SocialProfileConfig`.
@@ -47,4 +47,4 @@
   - `Catch2 v3.7.1` (`v3.7.1.tar.gz`): `c991b247a1a0d7bb9c39aa35faf0fe9e19764213f28ffba3109388e62ee0269c`
 
 ## Next Exact Task (After `feat/v0.2-launcher-suite` Integration)
-- Review `docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md` with Мишута and decide whether the next milestone is `v0.3` (Rust stateful WebSocket/QUIC community server + Rust background network client in launcher) or `M2` (Atmospheric Renderer in `MoLo.Core.dll`).
+- Run an adversarial bulldozer audit over `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md` (alongside `docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md`), patch any uncovered protocol/concurrency/security holes directly in the plan, then cut branch `feat/v0.3-social-netcode` and execute Phases 0–7 via TDD + 10k load-test gate.
