@@ -120,6 +120,10 @@ void ModuleHost::Register(std::unique_ptr<IMoLoModule> module) {
 }
 
 void ModuleHost::AttachAll() {
+    AttachAll(CoreConfig{});
+}
+
+void ModuleHost::AttachAll(const CoreConfig& cfg) {
     size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -133,7 +137,7 @@ void ModuleHost::AttachAll() {
             if (i >= entries_.size()) {
                 break;
             }
-            if (!entries_[i].info.default_enabled) {
+            if (!cfg.IsModuleEnabled(entries_[i].info.id, entries_[i].info.default_enabled)) {
                 entries_[i].status = "disabled";
                 continue;
             }

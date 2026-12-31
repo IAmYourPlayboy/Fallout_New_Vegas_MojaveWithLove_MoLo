@@ -18,6 +18,7 @@
 #include <sstream>
 #include <vector>
 
+#include "molo/core_config.hpp"
 #include "molo/core_runtime.hpp"
 #include "molo/heartbeat_module.hpp"
 #include "molo/module.hpp"
@@ -120,7 +121,8 @@ Result<std::string> ComputeFileSha256Hex(const std::wstring& path) {
 
 class FileAndIpcLogger final : public ILogger {
 public:
-    FileAndIpcLogger(std::string data_dir_utf8, IIpcClient& ipc) : ipc_(ipc) {
+    FileAndIpcLogger(std::string data_dir_utf8, IIpcClient& ipc, LogLevel min_level)
+        : ipc_(ipc), min_level_(min_level) {
         if (!data_dir_utf8.empty()) {
             std::error_code ec;
             const auto logs_dir = std::filesystem::path(Utf8ToWide(data_dir_utf8)) / L"logs";
@@ -132,6 +134,9 @@ public:
     }
 
     void Log(std::string_view level, std::string_view module, std::string_view message) override {
+        if (static_cast<int>(ParseLogLevel(level)) < static_cast<int>(min_level_)) {
+            return;
+        }
         const uint64_t ts = CurrentUnixMs();
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -162,6 +167,7 @@ public:
 
 private:
     IIpcClient& ipc_;
+    LogLevel min_level_ = LogLevel::Info;
     std::mutex mu_;
     std::ofstream file_;
 };
@@ -270,7 +276,8 @@ void CoreRuntime::Run() {
 
     // Fallback to active-session.json when env vars were stripped (e.g. SteamStub relaunch)
     std::string handshake_warning;
-    if (host.pipe_name_utf8.empty() && !host.data_dir_utf8.empty()) {
+    std::string config_path_utf8 = GetEnvUtf8(L"MOLO_CONFIG_PATH");
+    if ((host.pipe_name_utf8.empty() || config_path_utf8.empty()) && !host.data_dir_utf8.empty()) {
         const auto hs_path = std::filesystem::path(Utf8ToWide(host.data_dir_utf8)) / L"runtime" /
                              L"active-session.json";
         std::ifstream hs_file(hs_path, std::ios::binary);
@@ -280,12 +287,36 @@ void CoreRuntime::Run() {
             auto parsed =
                 ParseAndValidateSessionHandshake(ss.str(), host.exe_path_utf8, CurrentUnixMs());
             if (parsed.Ok()) {
-                host.session_id = parsed.value->session_id;
-                host.pipe_name_utf8 = parsed.value->pipe_name;
-                host.edition = parsed.value->edition;
-            } else {
+                if (host.pipe_name_utf8.empty()) {
+                    host.session_id = parsed.value->session_id;
+                    host.pipe_name_utf8 = parsed.value->pipe_name;
+                    host.edition = parsed.value->edition;
+                }
+                if (config_path_utf8.empty() && !parsed.value->config_path.empty()) {
+                    config_path_utf8 = parsed.value->config_path;
+                }
+            } else if (host.pipe_name_utf8.empty()) {
                 handshake_warning = "Rejected active-session.json: " + parsed.error;
             }
+        }
+    }
+
+    CoreConfig runtime_cfg;
+    std::string config_warning;
+    if (!config_path_utf8.empty()) {
+        std::ifstream cfg_file(std::filesystem::path(Utf8ToWide(config_path_utf8)),
+                               std::ios::binary);
+        if (cfg_file) {
+            std::ostringstream ss;
+            ss << cfg_file.rdbuf();
+            auto parsed_cfg = ParseCoreConfig(ss.str());
+            if (parsed_cfg.Ok()) {
+                runtime_cfg = std::move(*parsed_cfg.value);
+            } else {
+                config_warning = "Invalid molo.config.json (using defaults): " + parsed_cfg.error;
+            }
+        } else {
+            config_warning = "Configured molo.config.json not found (using defaults)";
         }
     }
 
@@ -309,11 +340,14 @@ void CoreRuntime::Run() {
     host.xnvse_active = (::GetModuleHandleW(L"nvse_1_4.dll") != nullptr);
 
     ipc::NamedPipeClient ipc_client;
-    FileAndIpcLogger logger(host.data_dir_utf8, ipc_client);
+    FileAndIpcLogger logger(host.data_dir_utf8, ipc_client, runtime_cfg.min_log_level);
     HostPatternScanner scanner(module_base, text_rva, text_size, image_size);
 
     if (!handshake_warning.empty()) {
         logger.Log("warn", "MoLo.Core", handshake_warning);
+    }
+    if (!config_warning.empty()) {
+        logger.Log("warn", "MoLo.Core", config_warning);
     }
     if (!sha_res.Ok()) {
         logger.Log("warn", "MoLo.Core", "Executable SHA-256 fallback used: " + sha_res.error);
@@ -337,7 +371,7 @@ void CoreRuntime::Run() {
     ctx.BindHost(&module_host);
 
     module_host.Register(std::make_unique<CoreHeartbeatModule>());
-    module_host.AttachAll();
+    module_host.AttachAll(runtime_cfg);
 
     HANDLE shutdown_ev = g_shutdown_event.load(std::memory_order_acquire);
     if (shutdown_ev != nullptr && !g_shutdown_requested.load(std::memory_order_acquire)) {

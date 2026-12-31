@@ -36,6 +36,7 @@ add_library(molo_core_lib STATIC
     src/memory/pe_inspector.cpp
     src/ipc/ipc_framing.cpp
     src/ipc/pipe_client.cpp
+    src/core_config.cpp
     src/session_handshake.cpp
     src/module_host.cpp
     src/modules/heartbeat_module.cpp
@@ -93,6 +94,7 @@ add_executable(molo_core_tests
     tests/test_ipc_framing.cpp
     tests/test_session_handshake.cpp
     tests/test_module_host.cpp
+    tests/test_core_config.cpp
 )
 
 target_link_libraries(molo_core_tests PRIVATE

@@ -93,6 +93,9 @@ Result<SessionHandshake> ParseAndValidateSessionHandshake(
     hs.edition = std::move(*edition.value);
     hs.expected_exe_path = std::move(*expected_exe.value);
     hs.expires_at_unix_ms = expires_at;
+    if (doc.contains("config_path") && doc["config_path"].is_string()) {
+        hs.config_path = doc["config_path"].get<std::string>();
+    }
     return Result<SessionHandshake>::Success(std::move(hs));
 }
 

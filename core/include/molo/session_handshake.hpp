@@ -14,6 +14,7 @@ struct SessionHandshake {
     std::string edition;
     std::string expected_exe_path;
     uint64_t expires_at_unix_ms = 0;
+    std::string config_path;
 };
 
 [[nodiscard]] Result<SessionHandshake> ParseAndValidateSessionHandshake(

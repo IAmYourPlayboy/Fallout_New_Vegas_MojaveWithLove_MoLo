@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "molo/bridges.hpp"
+#include "molo/core_config.hpp"
 #include "molo/pattern_scanner.hpp"
 
 namespace molo {
@@ -94,6 +95,7 @@ public:
 
     void Register(std::unique_ptr<IMoLoModule> module);
     void AttachAll();
+    void AttachAll(const CoreConfig& cfg);
     void DetachAll();
 
     [[nodiscard]] std::vector<ModuleRecord> Statuses() const;
