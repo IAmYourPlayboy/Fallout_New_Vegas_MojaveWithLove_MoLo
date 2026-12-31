@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
   addCustomInstallation,
@@ -8,10 +8,20 @@ import {
   openLogsDir,
   pickGameDirectory,
   pingEngine,
+  removeCustomInstallation,
   subscribeBridgeEvents,
   type BridgeSnapshot,
   type GameInstallation,
 } from "../api/tauri";
+import { RU } from "../i18n/ru";
+
+export interface PingStats {
+  last: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  samples: number[];
+}
 
 export interface UseMoLoBridgeResult {
   installations: GameInstallation[];
@@ -20,15 +30,20 @@ export interface UseMoLoBridgeResult {
   loadingInstallations: boolean;
   bridge: BridgeSnapshot;
   lastPingRttMs: number | null;
+  pingStats: PingStats;
   pinging: boolean;
   actionError: string | null;
   setSelectedId: (id: string) => void;
   rescan: () => Promise<void>;
   addManualFolder: () => Promise<void>;
-  launchSelected: () => Promise<void>;
+  removeInstallation: (path: string) => Promise<void>;
+  launchSelected: (profileId?: string | null) => Promise<void>;
   sendPing: () => Promise<void>;
+  clearLogs: () => void;
   openLogs: () => Promise<void>;
 }
+
+const MAX_PING_SAMPLES = 10;
 
 const INITIAL_BRIDGE: BridgeSnapshot = {
   state: "offline",
@@ -45,9 +60,13 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loadingInstallations, setLoadingInstallations] = useState<boolean>(true);
   const [bridge, setBridge] = useState<BridgeSnapshot>(INITIAL_BRIDGE);
-  const [lastPingRttMs, setLastPingRttMs] = useState<number | null>(null);
+  const [pingSamples, setPingSamples] = useState<number[]>([]);
   const [pinging, setPinging] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const appendPingSample = useCallback((rttMs: number) => {
+    setPingSamples((prev) => [...prev.slice(-(MAX_PING_SAMPLES - 1)), rttMs]);
+  }, []);
 
   const rescan = useCallback(async () => {
     setLoadingInstallations(true);
@@ -111,7 +130,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
       },
       onPong: (pong) => {
         receivedLiveEvent = true;
-        setLastPingRttMs(pong.rtt_ms);
+        appendPingSample(pong.rtt_ms);
       },
     }).then((fn) => {
       if (!active) {
@@ -134,12 +153,12 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         unlisten();
       }
     };
-  }, [rescan]);
+  }, [rescan, appendPingSample]);
 
   const addManualFolder = useCallback(async () => {
     setActionError(null);
     try {
-      const folder = await pickGameDirectory();
+      const folder = await pickGameDirectory(RU.installations.pickFolderTitle);
       if (!folder) {
         return;
       }
@@ -151,52 +170,72 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
     }
   }, [rescan]);
 
+  const removeInstallation = useCallback(
+    async (path: string) => {
+      setActionError(null);
+      try {
+        await removeCustomInstallation(path);
+        await rescan();
+      } catch (err) {
+        setActionError(String(err));
+      }
+    },
+    [rescan],
+  );
+
   const selectedInstallation =
     installations.find((item) => item.id === selectedId) ?? installations[0] ?? null;
 
-  const launchSelected = useCallback(async () => {
-    if (!selectedInstallation) {
-      return;
-    }
-    setActionError(null);
-    setLastPingRttMs(null);
-    setBridge({
-      state: "launching",
-      pid: null,
-      message: "Запуск FalloutNV.exe и внедрение MoLo.Core.dll...",
-      hello: null,
-      heartbeat_count: 0,
-      last_uptime_ms: null,
-      logs: [],
-    });
-    try {
-      const res = await launchGame(selectedInstallation.id);
-      setBridge((prev) => ({
-        ...prev,
-        pid: res.pid,
-      }));
-    } catch (err) {
-      const msg = String(err);
-      setActionError(msg);
-      setBridge((prev) => ({
-        ...prev,
-        state: "error",
-        message: msg,
-      }));
-    }
-  }, [selectedInstallation]);
+  const launchSelected = useCallback(
+    async (profileId?: string | null) => {
+      if (!selectedInstallation) {
+        return;
+      }
+      setActionError(null);
+      setPingSamples([]);
+      setBridge({
+        state: "launching",
+        pid: null,
+        message: RU.bridge.launchingMessage,
+        hello: null,
+        heartbeat_count: 0,
+        last_uptime_ms: null,
+        logs: [],
+      });
+      try {
+        const res = await launchGame(selectedInstallation.id, profileId ?? null);
+        setBridge((prev) => ({
+          ...prev,
+          pid: res.pid,
+        }));
+      } catch (err) {
+        const msg = String(err);
+        setActionError(msg);
+        setBridge((prev) => ({
+          ...prev,
+          state: "error",
+          message: msg,
+        }));
+      }
+    },
+    [selectedInstallation],
+  );
 
   const sendPing = useCallback(async () => {
     setPinging(true);
     setActionError(null);
     try {
       const res = await pingEngine();
-      setLastPingRttMs(res.rtt_ms);
+      appendPingSample(res.rtt_ms);
     } catch (err) {
       setActionError(String(err));
     } finally {
       setPinging(false);
     }
+  }, [appendPingSample]);
+
+  const clearLogs = useCallback(() => {
+    setBridge((prev) => ({ ...prev, logs: [] }));
   }, []);
 
   const openLogs = useCallback(async () => {
@@ -208,20 +247,45 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
     }
   }, []);
 
+  const pingStats = useMemo<PingStats>(() => {
+    if (pingSamples.length === 0) {
+      return { last: null, avg: null, min: null, max: null, samples: [] };
+    }
+    const last = pingSamples[pingSamples.length - 1] ?? null;
+    let sum = 0;
+    let min = pingSamples[0] ?? 0;
+    let max = pingSamples[0] ?? 0;
+    for (const s of pingSamples) {
+      sum += s;
+      if (s < min) min = s;
+      if (s > max) max = s;
+    }
+    return {
+      last,
+      avg: Math.round((sum / pingSamples.length) * 10) / 10,
+      min,
+      max,
+      samples: pingSamples,
+    };
+  }, [pingSamples]);
+
   return {
     installations,
     selectedId,
     selectedInstallation,
     loadingInstallations,
     bridge,
-    lastPingRttMs,
+    lastPingRttMs: pingStats.last,
+    pingStats,
     pinging,
     actionError,
     setSelectedId,
     rescan,
     addManualFolder,
+    removeInstallation,
     launchSelected,
     sendPing,
+    clearLogs,
     openLogs,
   };
 }

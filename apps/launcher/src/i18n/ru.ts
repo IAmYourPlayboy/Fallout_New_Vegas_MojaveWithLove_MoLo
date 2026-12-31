@@ -1,21 +1,202 @@
 import type { BridgeConnectionState, Edition } from "../api/tauri";
 
+export type NavTabId =
+  | "home"
+  | "profiles"
+  | "ini"
+  | "plugins"
+  | "companions"
+  | "diagnostics";
+
 export const RU = {
   brandTitle: "#MojaveWithLove",
-  brandSub: "MoLo · Платформа расширения Fallout: New Vegas",
-  versionBadge: "v0.1 Foundation",
+  brandShort: "MoLo",
+  brandSub: "Платформа запуска и расширения Fallout: New Vegas",
+  versionBadge: "v0.2",
   legalTag: "Non-Destructive · Zero Bethesda Assets",
+
+  window: {
+    minimize: "Свернуть",
+    maximize: "Развернуть",
+    close: "Закрыть",
+    toggleChat: "Глобальный чат",
+    chatOpenTitle: "Скрыть панель глобального чата",
+    chatClosedTitle: "Открыть панель глобального чата",
+  },
+
+  nav: {
+    home: "Главная",
+    profiles: "Профили",
+    ini: "Настройки игры",
+    plugins: "Плагины и данные",
+    companions: "Сообщники",
+    diagnostics: "Диагностика и логи",
+  } satisfies Record<NavTabId, string>,
 
   installations: {
     heading: "Установки игры",
+    selectLabel: "Активная копия игры",
     rescan: "Пересканировать",
     addFolder: "Добавить папку",
-    empty: "Копии Fallout: New Vegas не найдены. Укажите папку с FalloutNV.exe вручную.",
+    removeFolder: "Убрать из списка",
+    pickFolderTitle: "Выберите папку с Fallout: New Vegas",
+    empty:
+      "Копии Fallout: New Vegas не найдены. Укажите папку с FalloutNV.exe вручную.",
     loading: "Поиск установок...",
+    pathLabel: "Путь установки",
+  },
+
+  home: {
+    heading: "Запуск и состояние сессии",
+    activeProfileLabel: "Профиль запуска",
+    manageProfilesLink: "Настроить профили",
+    quickPassport: "Краткий паспорт копии",
+    modulesHeading: "Состояние модулей ядра",
+    noProfileSelected: "Профиль не выбран",
+    launchesCount: (count: number): string => `Запусков: ${count}`,
+  },
+
+  profiles: {
+    heading: "Профили запуска",
+    subtitle:
+      "Изолированные пресеты параметров MoLo.Core.dll без изменения файлов в папке игры.",
+    listHeading: "Список профилей",
+    createHeading: "Новый профиль",
+    nameLabel: "Название профиля",
+    namePlaceholder: "Например: Выживание (Хардкор)",
+    cloneFromLabel: "Базовый профиль (опционально)",
+    cloneNone: "С нуля (стандартные параметры)",
+    createBtn: "Создать профиль",
+    activeBadge: "Активный",
+    makeActiveBtn: "Сделать активным",
+    saveBtn: "Сохранить изменения",
+    savedNotice: "Профиль сохранён.",
+    deleteBtn: "Удалить профиль",
+    deleteDisabledHint: "Нельзя удалить последний оставшийся профиль.",
+    logLevelLabel: "Уровень логов ядра (molo.config.json)",
+    logLevels: {
+      debug: "Debug (подробный)",
+      info: "Info (обычный)",
+      warn: "Warn (предупреждения)",
+      error: "Error (только ошибки)",
+    },
+    modulesHeading: "Модули ядра MoLo.Core.dll",
+    extraArgsLabel: "Дополнительные аргументы (по одному на строку)",
+    extraArgsPlaceholder: "-windowed",
+    launchStats: (count: number, lastUnixMs: number | null): string => {
+      if (lastUnixMs === null) {
+        return `Запусков: ${count} · ещё не запускался`;
+      }
+      const dateStr = new Date(lastUnixMs).toLocaleString("ru-RU");
+      return `Запусков: ${count} · последний: ${dateStr}`;
+    },
+    loading: "Загрузка профилей...",
+  },
+
+  ini: {
+    heading: "Настройки игры (Fallout INI)",
+    subtitle:
+      "Безопасное редактирование Fallout.ini и FalloutPrefs.ini в папке Документы. Папка игры не затрагивается.",
+    dirLabel: "Каталог INI",
+    dirMissingBanner:
+      "Файлы Fallout.ini / FalloutPrefs.ini ещё не созданы. Запустите игру один раз или сохраните настройки, чтобы создать их.",
+    filesStatus: (hasIni: boolean, hasPrefs: boolean): string =>
+      `Fallout.ini: ${hasIni ? "найден" : "отсутствует"} · FalloutPrefs.ini: ${hasPrefs ? "найден" : "отсутствует"}`,
+    displaySection: "Экран и обзор",
+    resolutionLabel: "Разрешение экрана",
+    widthLabel: "Ширина (px)",
+    heightLabel: "Высота (px)",
+    fullscreenLabel: "Полноэкранный режим",
+    vsyncLabel: "Вертикальная синхронизация (VSync)",
+    worldFovLabel: "Поле зрения мира (World FOV)",
+    firstPersonFovLabel: "Поле зрения от 1-го лица (1st-Person FOV)",
+    controlsSection: "Управление и запуск",
+    disableMouseAccelLabel: "Отключить ускорение мыши",
+    skipIntroVideoLabel: "Пропускать вступительные ролики",
+    backgroundAudioLabel: "Не отключать звук при сворачивании (Alt+Tab)",
+    saveBtn: "Сохранить (с автобэкапом)",
+    savingBtn: "Сохранение...",
+    reloadBtn: "Перечитать с диска",
+    savedNotice: "Настройки INI сохранены. Предыдущая версия скопирована в резерв.",
+    restoredNotice: "Резервная копия INI успешно восстановлена.",
+    backupsHeading: "Резервные копии INI",
+    backupsEmpty:
+      "Резервные копии появятся здесь автоматически перед первым сохранением настроек.",
+    restoreBtn: "Восстановить",
+    restoringBtn: "Восстановление...",
+    loading: "Чтение INI-файлов...",
+  },
+
+  plugins: {
+    heading: "Плагины и данные (Read-Only)",
+    subtitle:
+      "Только чтение каталога Data и списка plugins.txt. Файлы в папке установки игры никогда не изменяются.",
+    readOnlyBadge: "Только чтение",
+    searchPlaceholder: "Фильтр по имени .esm / .esp...",
+    refreshBtn: "Обновить список",
+    summaryCount: (total: number, active: number): string =>
+      `Всего файлов: ${total} · активных: ${active}`,
+    colOrder: "#",
+    colFile: "Файл плагина",
+    colType: "Тип",
+    colStatus: "Статус",
+    colTag: "Компонент",
+    colSize: "Размер",
+    typeMaster: "Master (.esm)",
+    typePlugin: "Plugin (.esp)",
+    statusActive: "Активен",
+    statusInactive: "Не активен",
+    tagPcrLang: "PCR Локализация",
+    tagBaseGame: "Базовая игра",
+    tagCustom: "Мод / сторонний",
+    empty: "Плагины .esm / .esp в папке Data не обнаружены.",
+    loading: "Чтение списка плагинов...",
+    noInstallation: "Выберите установку игры для просмотра плагинов.",
+  },
+
+  companions: {
+    heading: "Сообщники",
+    subtitle:
+      "Профиль присутствия и глобальный чат сообщества MoLo. В v0.2 работает честный локальный режим без сетевых подключений.",
+    offlineBadge: "Офлайн · локальный режим v0.2",
+    offlineNotice:
+      "Сетевой бэкенд сообщества и WebSocket-синхронизация планируются в v0.3. Сейчас вы можете настроить свой позывной, проверить отображение статуса игры и протестировать интерфейс глобального чата локально — без ботов и без фоновых запросов в сеть.",
+    profileHeading: "Мой профиль сообщника",
+    callsignLabel: "Позывной (2–24 символа)",
+    callsignPlaceholder: "Курьер",
+    shareActivityLabel: "Показывать статус текущей сессии Fallout: New Vegas",
+    saveProfileBtn: "Сохранить позывной",
+    savedNotice: "Профиль сообщника сохранён.",
+    currentStatusLabel: "Текущий статус",
+    statusInLauncher: "В лаунчере",
+    statusHidden: "В лаунчере (активность скрыта)",
+    statusInMojave: (editionLabel: string, pid: number | null): string =>
+      pid !== null
+        ? `В Мохаве · ${editionLabel} · PID ${pid}`
+        : `В Мохаве · ${editionLabel}`,
+    rosterHeading: "Участники рядом",
+    youTag: "Вы",
+    rosterEmptyHint:
+      "Другие сообщники появятся здесь после подключения сетевого сервера в v0.3.",
+  },
+
+  chat: {
+    heading: "Глобальный чат",
+    channelLabel: "#мохаве-общий",
+    offlineBadge: "Офлайн-превью",
+    empty:
+      "Локальная лента чата пуста. Напишите сообщение ниже, чтобы проверить отображение позывного и курсора seq — в сеть ничего не отправляется.",
+    inputPlaceholder: "Сообщение в #мохаве-общий (локально)...",
+    sendBtn: "Отправить",
+    clearBtn: "Очистить",
+    tooLongError: "Сообщение не может превышать 280 символов.",
+    seqPrefix: "seq",
+    charsCounter: (current: number, max: number): string => `${current}/${max}`,
   },
 
   diagnostics: {
     heading: "Паспорт установки",
+    pageHeading: "Диагностика и поток логов",
     edition: "Издание",
     version: "Версия EXE",
     size: "Размер EXE",
@@ -31,17 +212,23 @@ export const RU = {
     xnvseActive: "Активен в памяти",
     plugins: "Плагины и DLC",
     zeroDlcs: "0 DLC (чистая база)",
-    healthHeading: "Диагностика",
+    healthHeading: "Проверки целостности",
     unknownVersion: "Неизвестно",
+    pingHistoryHeading: "Телеметрия Ping (последние 10)",
+    pingAvg: "Средний",
+    pingMin: "Мин",
+    pingMax: "Макс",
+    pingCount: "Замеров",
   },
 
   bridge: {
     heading: "Мост Приложение ↔ Движок",
     launchCta: "Запустить Fallout: New Vegas",
     launchingCta: "Запуск...",
+    launchingMessage: "Запуск FalloutNV.exe и внедрение MoLo.Core.dll...",
     runningCta: "Сессия активна",
     pingBtn: "Ping движок",
-    openLogs: "Открыть логи",
+    openLogs: "Открыть папку логов",
     heartbeatLabel: "Heartbeat",
     uptimeLabel: "Аптайм ядра",
     rttLabel: "Задержка Ping",
@@ -65,22 +252,27 @@ export const RU = {
 
   logs: {
     heading: "Поток логов MoLo.Core.dll",
-    empty: "Логи ядра появятся здесь сразу после подключения к процессу FalloutNV.exe.",
+    empty:
+      "Логи ядра появятся здесь сразу после подключения к процессу FalloutNV.exe.",
     filterAll: "Все",
+    searchPlaceholder: "Поиск по модулю или тексту...",
+    autoScroll: "Автопрокрутка",
+    clearBtn: "Очистить",
   },
 
   modules: {
     heading: "Модульная архитектура ядра",
     active: "Активен",
+    disabled: "Отключён профилем",
     standby: "Ожидание игры",
     roadmap: "Зарезервировано",
     planned: [
       {
         id: "CoreHeartbeat",
-        version: "0.1.0",
+        version: "0.2.0",
         title: "CoreHeartbeat & IPC",
-        desc: "Живой мост Named Pipe, SEH-изоляция, сканер сигнатур памяти.",
-        milestone: "M0",
+        desc: "Живой мост Named Pipe, SEH-изоляция, конфиг molo.config.json и сканер памяти.",
+        milestone: "M0.2",
         implemented: true,
       },
       {
@@ -130,6 +322,21 @@ export const RU = {
         return "Epic Games";
       case "Unknown":
         return "Универсальный профиль";
+    }
+  },
+
+  editionShort: (edition: Edition): string => {
+    switch (edition) {
+      case "SteamPCR":
+        return "Steam PCR";
+      case "SteamWW":
+        return "Steam WW";
+      case "GOG":
+        return "GOG";
+      case "Epic":
+        return "Epic";
+      case "Unknown":
+        return "FNV";
     }
   },
 } as const;
