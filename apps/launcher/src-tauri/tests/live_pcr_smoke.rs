@@ -8,9 +8,10 @@ use molo_launcher_lib::discovery::{discover_all, Edition, KNOWN_STEAM_PCR_SHA256
 use molo_launcher_lib::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent};
 use molo_launcher_lib::ipc::protocol::{IpcEnvelope, IpcMessage};
 use molo_launcher_lib::launcher::bootstrap::{
-    now_unix_ms, remove_session_handshake, resolve_runtime_binaries, run_bootstrapper,
+    now_unix_ms, remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper,
     select_launch_mode, write_session_handshake, SessionHandshakeFile,
 };
+use molo_launcher_lib::profiles::{write_profile_runtime_config, MoLoProfile};
 use tokio::sync::mpsc;
 
 fn snapshot_dir(root: &Path) -> BTreeMap<String, (u64, Option<SystemTime>)> {
@@ -74,13 +75,29 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
     let pipe_name = format!(r"\\.\pipe\MoLo_IPC_{session_id}");
     let mode = select_launch_mode(&pcr);
 
+    let mut modules = BTreeMap::new();
+    modules.insert("CoreHeartbeat".to_string(), true);
+    let smoke_profile = MoLoProfile {
+        id: format!("live-smoke-{session_id}"),
+        name: "Live Smoke Profile".to_string(),
+        installation_id: Some(pcr.id.clone()),
+        log_level: "debug".to_string(),
+        modules,
+        extra_args: Vec::new(),
+        launch_count: 0,
+        last_launched_unix_ms: None,
+    };
+    let config_path = write_profile_runtime_config(&data_dir, &smoke_profile)
+        .expect("profile molo.config.json written");
+    let config_path_str = config_path.to_string_lossy().into_owned();
+
     let hs = SessionHandshakeFile {
         session_id: session_id.clone(),
         pipe_name: pipe_name.clone(),
         edition: pcr.edition.as_str().to_string(),
         expected_exe_path: pcr.exe_path.clone(),
         expires_at_unix_ms: now_unix_ms().saturating_add(60_000),
-        config_path: None,
+        config_path: Some(config_path_str.clone()),
     };
     write_session_handshake(&data_dir, &hs).expect("handshake written");
 
@@ -95,12 +112,12 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
         &session_id,
         &pipe_name,
         &data_dir,
-        None,
+        Some(&config_path),
     )
     .await
     .expect("bootstrapper launched FalloutNV.exe");
 
-    println!("Spawned FalloutNV.exe PID={pid} via mode={mode:?}");
+    println!("Spawned FalloutNV.exe PID={pid} via mode={mode:?} config={config_path_str}");
 
     let mut got_hello = false;
     let mut got_heartbeat = false;
@@ -119,6 +136,12 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
                     );
                     assert_eq!(h.edition, "SteamPCR");
                     assert_eq!(h.exe_sha256, KNOWN_STEAM_PCR_SHA256);
+                    assert!(
+                        h.modules
+                            .iter()
+                            .any(|m| m.id == "CoreHeartbeat" && m.status == "active"),
+                        "Expected CoreHeartbeat active per molo.config.json"
+                    );
                     got_hello = true;
 
                     let (pong, rtt_ms) = pipe
@@ -154,7 +177,10 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
     terminate_pid(pid);
     tokio::time::sleep(Duration::from_millis(500)).await;
     pipe.shutdown();
-    remove_session_handshake(&data_dir);
+    remove_session_handshake_for(&data_dir, &session_id);
+    if let Some(smoke_dir) = config_path.parent() {
+        let _ = fs::remove_dir_all(smoke_dir);
+    }
 
     assert!(got_hello, "Expected CoreHello from MoLo.Core.dll");
     assert!(ping_rtt.is_some(), "Expected Pong RTT from MoLo.Core.dll");
