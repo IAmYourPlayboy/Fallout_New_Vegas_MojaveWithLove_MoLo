@@ -1,64 +1,160 @@
-import { DiagnosticsGrid } from "./components/DiagnosticsGrid";
-import { InstallationsPanel } from "./components/InstallationsPanel";
-import { LaunchBridgePanel } from "./components/LaunchBridgePanel";
-import { LogConsole } from "./components/LogConsole";
-import { ModulesDrawer } from "./components/ModulesDrawer";
-import { TopBar } from "./components/TopBar";
+import { useState } from "react";
+
+import { GlobalChatDock } from "./components/GlobalChatDock";
+import { Sidebar } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
+import { useIniSettings } from "./hooks/useIniSettings";
 import { useMoLoBridge } from "./hooks/useMoLoBridge";
+import { usePlugins } from "./hooks/usePlugins";
+import { useProfiles } from "./hooks/useProfiles";
+import { useSocialPreview } from "./hooks/useSocialPreview";
+import type { NavTabId } from "./i18n/ru";
+import { CompanionsView } from "./views/CompanionsView";
+import { DiagnosticsView } from "./views/DiagnosticsView";
+import { HomeView } from "./views/HomeView";
+import { IniSettingsView } from "./views/IniSettingsView";
+import { PluginsView } from "./views/PluginsView";
+import { ProfilesView } from "./views/ProfilesView";
 
 export function App() {
-  const {
-    installations,
-    selectedId,
-    selectedInstallation,
-    loadingInstallations,
-    bridge,
-    lastPingRttMs,
-    pinging,
-    actionError,
-    setSelectedId,
-    rescan,
-    addManualFolder,
-    launchSelected,
-    sendPing,
-    openLogs,
-  } = useMoLoBridge();
+  const [activeTab, setActiveTab] = useState<NavTabId>("home");
+  const [chatOpen, setChatOpen] = useState<boolean>(false);
+
+  const bridgeHook = useMoLoBridge();
+  const profilesHook = useProfiles();
+  const iniHook = useIniSettings();
+  const pluginsHook = usePlugins(bridgeHook.selectedInstallation?.id ?? null);
+  const socialHook = useSocialPreview(
+    bridgeHook.bridge,
+    bridgeHook.selectedInstallation,
+  );
+
+  const handleLaunch = () => {
+    const profileId = profilesHook.activeProfile?.id ?? null;
+    void bridgeHook.launchSelected(profileId).then(() => {
+      void profilesHook.reload();
+    });
+  };
 
   return (
-    <div className="molo-shell">
-      <TopBar />
+    <div className="app-frame">
+      <TitleBar
+        bridge={bridgeHook.bridge}
+        chatOpen={chatOpen}
+        onToggleChat={() => setChatOpen((prev) => !prev)}
+      />
 
-      <main className="molo-grid">
-        <div className="molo-col">
-          <InstallationsPanel
-            installations={installations}
-            selectedId={selectedId}
-            loading={loadingInstallations}
-            onSelect={setSelectedId}
-            onRescan={() => void rescan()}
-            onAddManual={() => void addManualFolder()}
+      <div className="app-body">
+        <Sidebar
+          activeTab={activeTab}
+          bridge={bridgeHook.bridge}
+          profilesCount={profilesHook.state.profiles.length}
+          logsCount={bridgeHook.bridge.logs.length}
+          onSelectTab={setActiveTab}
+        />
+
+        <main className="main-content">
+          {activeTab === "home" ? (
+            <HomeView
+              installations={bridgeHook.installations}
+              selectedId={bridgeHook.selectedId}
+              selectedInstallation={bridgeHook.selectedInstallation}
+              loadingInstallations={bridgeHook.loadingInstallations}
+              profiles={profilesHook.state.profiles}
+              activeProfile={profilesHook.activeProfile}
+              bridge={bridgeHook.bridge}
+              pingStats={bridgeHook.pingStats}
+              pinging={bridgeHook.pinging}
+              actionError={bridgeHook.actionError}
+              onSelectInstallation={bridgeHook.setSelectedId}
+              onSelectProfile={(id) => void profilesHook.selectActive(id)}
+              onRescan={() => void bridgeHook.rescan()}
+              onAddManual={() => void bridgeHook.addManualFolder()}
+              onLaunch={handleLaunch}
+              onPing={() => void bridgeHook.sendPing()}
+              onOpenLogs={() => void bridgeHook.openLogs()}
+              onNavigate={setActiveTab}
+            />
+          ) : null}
+
+          {activeTab === "profiles" ? (
+            <ProfilesView
+              profilesState={profilesHook.state}
+              loading={profilesHook.loading}
+              saving={profilesHook.saving}
+              error={profilesHook.error}
+              onCreate={profilesHook.create}
+              onUpdate={profilesHook.update}
+              onDelete={profilesHook.remove}
+              onSetActive={profilesHook.selectActive}
+            />
+          ) : null}
+
+          {activeTab === "ini" ? (
+            <IniSettingsView
+              response={iniHook.response}
+              draft={iniHook.draft}
+              dirty={iniHook.dirty}
+              loading={iniHook.loading}
+              saving={iniHook.saving}
+              restoringId={iniHook.restoringId}
+              error={iniHook.error}
+              notice={iniHook.notice}
+              onUpdateDraft={iniHook.updateDraft}
+              onSave={iniHook.save}
+              onReload={iniHook.reload}
+              onRestore={iniHook.restore}
+            />
+          ) : null}
+
+          {activeTab === "plugins" ? (
+            <PluginsView
+              selectedInstallation={bridgeHook.selectedInstallation}
+              plugins={pluginsHook.plugins}
+              loading={pluginsHook.loading}
+              error={pluginsHook.error}
+              onReload={pluginsHook.reload}
+              onRemoveInstallation={bridgeHook.removeInstallation}
+            />
+          ) : null}
+
+          {activeTab === "companions" ? (
+            <CompanionsView
+              profile={socialHook.profile}
+              loading={socialHook.loading}
+              saving={socialHook.saving}
+              error={socialHook.error}
+              notice={socialHook.notice}
+              liveStatusLabel={socialHook.liveStatusLabel}
+              inGame={socialHook.inGame}
+              onSaveProfile={socialHook.saveProfile}
+            />
+          ) : null}
+
+          {activeTab === "diagnostics" ? (
+            <DiagnosticsView
+              installation={bridgeHook.selectedInstallation}
+              bridge={bridgeHook.bridge}
+              pingStats={bridgeHook.pingStats}
+              pinging={bridgeHook.pinging}
+              onPing={() => void bridgeHook.sendPing()}
+              onClearLogs={bridgeHook.clearLogs}
+              onOpenLogs={() => void bridgeHook.openLogs()}
+            />
+          ) : null}
+        </main>
+
+        {chatOpen ? (
+          <GlobalChatDock
+            callsign={socialHook.profile.callsign}
+            liveStatusLabel={socialHook.liveStatusLabel}
+            messages={socialHook.messages}
+            chatError={socialHook.chatError}
+            onSend={socialHook.sendMessage}
+            onClear={socialHook.clearMessages}
           />
-
-          <DiagnosticsGrid installation={selectedInstallation} hello={bridge.hello} />
-
-          <ModulesDrawer hello={bridge.hello} />
-        </div>
-
-        <div className="molo-col">
-          <LaunchBridgePanel
-            canLaunch={selectedInstallation !== null}
-            bridge={bridge}
-            lastPingRttMs={lastPingRttMs}
-            pinging={pinging}
-            actionError={actionError}
-            onLaunch={() => void launchSelected()}
-            onPing={() => void sendPing()}
-            onOpenLogs={() => void openLogs()}
-          />
-
-          <LogConsole logs={bridge.logs} />
-        </div>
-      </main>
+        ) : null}
+      </div>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 [package]
 name = "molo-launcher"
-version = "0.1.0"
+version = "0.2.0"
 description = "#MojaveWithLove (MoLo) — Companion Launcher & Runtime Platform for Fallout: New Vegas"
 authors = ["IAmYourPlayboy"]
 edition = "2021"

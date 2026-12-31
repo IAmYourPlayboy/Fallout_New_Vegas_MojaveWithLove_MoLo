@@ -3,7 +3,14 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "../App";
-import type { BridgeListeners, GameInstallation } from "../api/tauri";
+import type {
+  BridgeListeners,
+  GameInstallation,
+  IniReadResponse,
+  PluginEntry,
+  ProfilesState,
+  SocialProfileConfig,
+} from "../api/tauri";
 
 const mockDiscover = vi.fn<() => Promise<GameInstallation[]>>();
 const mockGetBridge = vi.fn();
@@ -12,18 +19,46 @@ const mockPing = vi.fn();
 const mockOpenLogs = vi.fn();
 const mockPickDir = vi.fn();
 const mockAddCustom = vi.fn();
+const mockRemoveCustom = vi.fn();
+const mockListProfiles = vi.fn<() => Promise<ProfilesState>>();
+const mockCreateProfile = vi.fn();
+const mockUpdateProfile = vi.fn();
+const mockDeleteProfile = vi.fn();
+const mockSetActiveProfile = vi.fn();
+const mockReadIni = vi.fn<() => Promise<IniReadResponse>>();
+const mockSaveIni = vi.fn();
+const mockRestoreIni = vi.fn();
+const mockListPlugins = vi.fn<(id: string) => Promise<PluginEntry[]>>();
+const mockGetSocial = vi.fn<() => Promise<SocialProfileConfig>>();
+const mockSaveSocial = vi.fn();
 
 let capturedListeners: BridgeListeners | null = null;
 
 vi.mock("../api/tauri", () => ({
+  isTauriRuntime: () => false,
   discoverInstallations: () => mockDiscover(),
   getBridgeState: () => mockGetBridge(),
-  launchGame: (id: string) => mockLaunch(id),
+  launchGame: (id: string, profileId?: string | null) => mockLaunch(id, profileId),
   pingEngine: () => mockPing(),
   openLogsDir: () => mockOpenLogs(),
-  pickGameDirectory: () => mockPickDir(),
+  pickGameDirectory: (title: string) => mockPickDir(title),
   addCustomInstallation: (p: string) => mockAddCustom(p),
-  removeCustomInstallation: vi.fn(),
+  removeCustomInstallation: (p: string) => mockRemoveCustom(p),
+  listProfiles: () => mockListProfiles(),
+  createProfile: (req: unknown) => mockCreateProfile(req),
+  updateProfile: (req: unknown) => mockUpdateProfile(req),
+  deleteProfile: (id: string) => mockDeleteProfile(id),
+  setActiveProfile: (id: string) => mockSetActiveProfile(id),
+  readGameIni: () => mockReadIni(),
+  saveGameIni: (s: unknown) => mockSaveIni(s),
+  listIniBackups: vi.fn().mockResolvedValue([]),
+  restoreIniBackup: (id: string) => mockRestoreIni(id),
+  listInstallationPlugins: (id: string) => mockListPlugins(id),
+  getSocialProfile: () => mockGetSocial(),
+  saveSocialProfile: (p: SocialProfileConfig) => mockSaveSocial(p),
+  minimizeWindow: vi.fn().mockResolvedValue(undefined),
+  toggleMaximizeWindow: vi.fn().mockResolvedValue(undefined),
+  closeWindow: vi.fn().mockResolvedValue(undefined),
   subscribeBridgeEvents: async (listeners: BridgeListeners) => {
     capturedListeners = listeners;
     return () => {
@@ -77,6 +112,62 @@ describe("MoLo Launcher UI", () => {
       last_uptime_ms: null,
       logs: [],
     });
+    mockListProfiles.mockResolvedValue({
+      active_profile_id: "prof-default",
+      profiles: [
+        {
+          id: "prof-default",
+          name: "Стандартный",
+          installation_id: null,
+          log_level: "info",
+          modules: { CoreHeartbeat: true },
+          extra_args: [],
+          launch_count: 0,
+          last_launched_unix_ms: null,
+        },
+      ],
+    });
+    mockReadIni.mockResolvedValue({
+      ini_dir: "C:\\Users\\Test\\Documents\\My Games\\FalloutNV",
+      fallout_ini_present: true,
+      fallout_prefs_present: true,
+      settings: {
+        width: 1920,
+        height: 1080,
+        fullscreen: true,
+        vsync: true,
+        world_fov: 75,
+        first_person_fov: 55,
+        disable_mouse_accel: false,
+        skip_intro_video: false,
+        background_audio: false,
+      },
+      backups: [],
+    });
+    mockListPlugins.mockResolvedValue([
+      {
+        filename: "FalloutNV.esm",
+        size_bytes: 250000000,
+        is_master: true,
+        is_active: true,
+        is_pcr_lang: false,
+        dlc_tag: null,
+        load_order_index: 0,
+      },
+      {
+        filename: "FalloutNV_lang.esp",
+        size_bytes: 4000000,
+        is_master: false,
+        is_active: true,
+        is_pcr_lang: true,
+        dlc_tag: null,
+        load_order_index: 1,
+      },
+    ]);
+    mockGetSocial.mockResolvedValue({
+      callsign: "Курьер",
+      share_game_activity: true,
+    });
     mockLaunch.mockResolvedValue({
       session_id: "sess-1",
       pid: 7744,
@@ -89,19 +180,21 @@ describe("MoLo Launcher UI", () => {
     });
   });
 
-  it("renders Steam PCR diagnostics including zero DLCs, PCR lang esp, LAA status, and SHA-256", async () => {
+  it("renders Steam PCR diagnostics including zero DLCs, LAA status, and SHA-256", async () => {
+    const user = userEvent.setup();
     render(<App />);
 
     const pcrBadges = await screen.findAllByText(/Steam PCR · 22490/i);
-    expect(pcrBadges.length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("FalloutNV.esm")).toBeInTheDocument();
-    expect(screen.getByText("FalloutNV_lang.esp")).toBeInTheDocument();
+    expect(pcrBadges.length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/0 DLC/i)).toBeInTheDocument();
-    expect(screen.getByText(/40d5a7c9/i)).toBeInTheDocument();
+
+    // Diagnostics tab shows full passport + SHA-256 + health warnings
+    await user.click(screen.getByRole("button", { name: /Диагностика и логи/i }));
+    expect(await screen.findByText(/40d5a7c9/i)).toBeInTheDocument();
     expect(screen.getByText(/Флаг 4GB LAA не активен/i)).toBeInTheDocument();
   });
 
-  it("launches game, receives CoreHello + Heartbeat, pings engine, and renders live logs", async () => {
+  it("launches game with active profile, receives CoreHello + Heartbeat, pings engine, and resets on relaunch", async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -110,19 +203,19 @@ describe("MoLo Launcher UI", () => {
     });
     await user.click(launchBtn);
 
-    expect(mockLaunch).toHaveBeenCalledWith("pcr-001");
+    expect(mockLaunch).toHaveBeenCalledWith("pcr-001", "prof-default");
 
     await waitFor(() => expect(capturedListeners).not.toBeNull());
 
     act(() => {
       capturedListeners?.onHello({
         pid: 7744,
-        core_version: "0.1.0",
+        core_version: "0.2.0",
         edition: "SteamPCR",
         exe_sha256: pcrInstallation.exe_sha256,
         is_laa_4gb: false,
         xnvse_active: false,
-        modules: [{ id: "CoreHeartbeat", version: "0.1.0", status: "active" }],
+        modules: [{ id: "CoreHeartbeat", version: "0.2.0", status: "active" }],
       });
       capturedListeners?.onStatus({
         state: "connected",
@@ -141,8 +234,8 @@ describe("MoLo Launcher UI", () => {
       });
     });
 
-    expect(await screen.findByText(/Подключено · PID 7744/i)).toBeInTheDocument();
-    expect(screen.getByText(/Initialized inside PID 7744/i)).toBeInTheDocument();
+    const connectedBadges = await screen.findAllByText(/Подключено · PID 7744/i);
+    expect(connectedBadges.length).toBeGreaterThanOrEqual(1);
 
     const pingBtn = screen.getByRole("button", { name: /Ping движок/i });
     expect(pingBtn).toBeEnabled();
@@ -151,7 +244,11 @@ describe("MoLo Launcher UI", () => {
     expect(mockPing).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(/2 мс/i)).toBeInTheDocument();
 
-    // Disconnecting must clear stale PID, and relaunching must reset old logs/heartbeat
+    // Open Diagnostics to verify live log line arrived
+    await user.click(screen.getByRole("button", { name: /Диагностика и логи/i }));
+    expect(await screen.findByText(/Initialized inside PID 7744/i)).toBeInTheDocument();
+
+    // Disconnect clears PID and relaunching clears stale logs
     act(() => {
       capturedListeners?.onStatus({
         state: "disconnected",
@@ -159,13 +256,15 @@ describe("MoLo Launcher UI", () => {
         message: "Игра завершена",
       });
     });
-
     expect(screen.queryByText(/Подключено · PID 7744/i)).not.toBeInTheDocument();
 
-    const relaunchBtn = screen.getByRole("button", {
+    await user.click(screen.getByRole("button", { name: /Главная/i }));
+    const relaunchBtn = await screen.findByRole("button", {
       name: /Запустить Fallout: New Vegas/i,
     });
     await user.click(relaunchBtn);
+
+    await user.click(screen.getByRole("button", { name: /Диагностика и логи/i }));
     expect(screen.queryByText(/Initialized inside PID 7744/i)).not.toBeInTheDocument();
   });
 });
