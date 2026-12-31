@@ -1,7 +1,7 @@
-# `#MojaveWithLove` (`MoLo`) `v0.3` — Мастер-план неткода v3 (Telegram-Grade Надёжность + Apple-Style 4 Блока)
+# `#MojaveWithLove` (`MoLo`) `v0.3` — Мастер-план неткода v3.1 (Telegram-Grade Надёжность + Apple-Style 4 Блока)
 
 > **Дата:** 2027-01-01
-> **Статус:** **v3 — Telegram-Grade надёжность + Apple-style карта из 4 монолитных блоков (готов к Фазам 0–6)**
+> **Статус:** **v3.1 — Финальный прогон-лабиринт (360° аудит стыков) пройден, готов к Фазам 0–6**
 > **База кодовой ветки:** `MoLo v0.2` (`feat/v0.2-launcher-suite` → `main`), оффлайн-UI развязан через `src/hooks/useSocialPreview.ts`, `src/views/CompanionsView.tsx`, `src/components/GlobalChatDock.tsx` и `src/styles/theme.css`.
 
 ---
@@ -100,12 +100,15 @@
 
 ### 2.1 Транспорт, REST и WS на одном `:443`
 - **Протокол:** `TCP 443`, `WSS` поверх `TLS 1.3`, `ALPN: ["http/1.1"]`, `TCP_NODELAY = true`.
-- **TLS 1.3 + Zero-Downtime Cert Swap:** строго `ECDSA P-256` или `Ed25519` (без `RSA`); `rustls::crypto::aws_lc_rs` + `Ticketer::new()` (авто-ротация STEK ~6 ч) + кастомный `ResolvesServerCert` на `ArcSwap<CertifiedKey>` — сигнал `SIGHUP` (или hourly mtime check) меняет TLS-сертификат на лету с **0 разорванными соединениями**!
-- **4 REST-роута (`hyper` 1.x `http1`, `max_buf_size(8192)`, idle `5 с`):**
-  1. `GET /v1/challenge` — stateless HMAC challenge `(challenge_id, ts_sec, difficulty, mac)`.
-  2. `POST /v1/token` — проверка PoW + anti-replay → 40-байтный HMAC-SHA256 токен + `peer_id`.
-  3. `GET /v1/channels/{id}/messages?after={seq}&before={seq}&limit=50` — единая точка догона (`>16` пропущенных), `Gap` и скролла архива (сначала RAM ring `0` I/O → потом SQLite WAL read-only). Возвращает `{ earliest_seq, head_seq, gap_dropped, items }`.
-  4. `GET /v1/presence?edition={e}&in_game={b}&page={p}&limit=30` — читает закешированный `Arc<PresenceSnapshot>` (пересобирается 1 тикером раз в `5 с`), возвращает `{ total_online, in_game, page, next_page, items }`.
+- **TLS 1.3 + Zero-Downtime Cert Swap:** строго `ECDSA P-256` или `Ed25519` (без `RSA`); `rustls::crypto::aws_lc_rs` + `Ticketer::new()` (авто-ротация STEK ~6 ч) + кастомный `ResolvesServerCert` на `ArcSwap<CertifiedKey>`. Единый кроссплатформенный `cert_store.reload_from_disk()` триггерится через: `#[cfg(unix)] SIGHUP`, hourly `mtime`-проверку и localhost `POST http://127.0.0.1:9100/reload-tls` — **0 разорванных соединений** и 100% компиляция/тестирование на Windows 11 и Linux!
+- **4 REST-роута (`hyper` 1.x `http1`, `max_buf_size(8192)`, `MAX_HTTP_BODY_BYTES = 1024`, `MAX_HTTP_HEADERS = 24`, idle/read `5 с`):**
+  1. `GET /v1/challenge` — публичный (IP rate-limited), stateless HMAC challenge `(challenge_id, ts_sec, difficulty, mac)`.
+  2. `POST /v1/token` — проверка PoW + anti-replay (`body <= 1024 B`) → 40-байтный HMAC-SHA256 токен + `peer_id`.
+  3. `GET /v1/channels/{id}/messages` — **требует `Authorization: Bearer <token>`** (проверка HMAC + `revocation_set` ~200 нс, `0` БД) + per-peer bucket (`burst 5, 1/2s`) + **`Semaphore(4)`** на чтение SQLite. Ровно **3 взаимоисключающих режима** (`after` + `before` вместе → `400 Bad Request`):
+     - `?limit=50` (без `after`/`before`) — последние `<= 50` сообщений канала (первый вход / смена `server_epoch`);
+     - `?after={seq}&limit=50` — догон `seq > after`; если `after + 1 < earliest_seq` или `head_seq - after > 50`, сразу возвращает `gap_dropped` + свежий хвост `50` сообщений;
+     - `?before={seq}&limit=50` — ленивая подгрузка архива вверх (`seq < before`).
+  4. `GET /v1/presence?edition={e}&in_game={b}&page={p}&limit=30` — **требует `Authorization: Bearer <token>`** + per-peer bucket (`burst 3, 1/5s`), читает закешированный `Arc<PresenceSnapshot>` (пересобирается 1 тикером раз в `5 с`), возвращает `{ total_online, in_game, page, next_page, items }`.
 - **WS Upgrade (`GET /v1/ws`):** `fastwebsockets::upgrade::upgrade` + `hyper::upgrade::on(req)` → освобождает буферы `hyper` и передаёт чистый `TokioIo<TlsStream<TcpStream>>` в `fastwebsockets::WebSocket` (`set_max_message_size(4096)`, `set_auto_pong(true)`).
 
 ### 2.2 Формат фрейма, лимиты и санитайзер (`shared/molo-net-proto`)
@@ -123,21 +126,21 @@ Byte 1..: MessagePack tuple payload (rmp_serde) или fixed little-endian (Ping
 | Opcode | Напр. | Фрейм | Поля | Назначение |
 |---|---|---|---|---|
 | `0x01` | C → S | `Hello` | `(proto_v: u8, token: Bytes, callsign: String, edition: u8, in_game: bool, channel_id: u16, last_applied_seq: u64)` | Первый обязательный фрейм после Upgrade (дедлайн `5 с`) |
-| `0x02` | S → C | `Welcome` | `(session_id: u64, peer_id: u64, head_seq: u64, earliest_seq: u64, inline_count: u8, online_total: u32, in_game_total: u32, heartbeat_s: u16, token_refresh_recommended: bool)` | Всегда `~64 B`! `inline_count` в `0..=16` |
+| `0x02` | S → C | `Welcome` | `(session_id: u64, peer_id: u64, server_epoch: u64, server_ts_ms: u64, head_seq: u64, earliest_seq: u64, inline_count: u8, online_total: u32, in_game_total: u32, heartbeat_s: u16, token_refresh_recommended: bool)` | Всегда `~80 B`! `server_epoch` (из SQLite `meta`) + `server_ts_ms` (`clock_offset_ms`) + `inline_count` в `0..=16` |
 | `0x03` | C → S | `SendMsg` | `(channel_id: u16, client_msg_id: u64, body: String)` | Идемпотентная отправка сообщения |
-| `0x04` | S → C | `AckMsg` | `(channel_id: u16, client_msg_id: u64, seq: u64, ts_ms: u64, status: u8)` | Приватный ACK (`0=Ok/Delivered, 1=Dedup, 2=RateLimited, 3=Rejected/Offline`) |
+| `0x04` | S → C | `Ack` | `(ack_kind: u8 /* 0=Chat, 1=Signal */, ref_id: u64 /* client_msg_id | signal_id */, seq: u64, ts_ms: u64, status: u8)` | Единый приватный ACK (`0=Ok/Delivered, 1=Dedup, 2=RateLimited, 3=Rejected/Offline`) |
 | `0x05` | S → C | `LiveMsg` | `(channel_id: u16, seq: u64, author_id: u64, callsign: String, edition: u8, ts_ms: u64, body: String)` | Broadcast `Arc<Bytes>` (`<= 1500 B`, без `client_msg_id`) |
 | `0x06` | C → S | `SetActivity` | `(callsign: String, edition: u8, in_game: bool)` | Смена позывного / статуса игры (rate-limited) |
 | `0x07` | S → C | `Drain` | `(reconnect_min_ms: u32, reconnect_max_ms: u32)` | Управляемый джиттер при плановом рестарте |
-| `0x08` | C ↔ S | `Ping` | `(nonce: u32)` (4B fixed) | Piggybacked keepalive + active `800 ms` probe |
-| `0x09` | C ↔ S | `Pong` | `(nonce: u32, online_total: u32, in_game_total: u32)` (12B fixed) | Ответ на `Ping` + свежие счётчики онлайна бесплатно! |
-| `0x0A` | C ↔ S | `Signal` | `(target_peer_id: u64, from_peer_id: u64, kind: u8, payload: Bytes /* <=512 B */, ts_ms: u64)` | **1-RTT эфемерные приглашения и кооп-сигналинг** (0 БД, 0 стейта на сервере!) |
+| `0x08` | C → S | `Ping` | `(nonce: u32)` (4B fixed, строго `C → S`) | Piggybacked keepalive + active `800 ms` probe |
+| `0x09` | S → C | `Pong` | `(nonce: u32, online_total: u32, in_game_total: u32)` (12B fixed, строго `S → C`) | Ответ на `Ping` + свежие счётчики онлайна бесплатно! |
+| `0x0A` | C ↔ S | `Signal` | `(signal_id: u64, target_peer_id: u64, from_peer_id: u64, from_callsign: String, from_edition: u8, kind: u8, payload: Bytes /* <=512 B */, ts_ms: u64)` | **1-RTT эфемерные приглашения и кооп-сигналинг** (0 БД, 0 стейта на сервере!) |
 
 **Коды `Signal.kind`:**
 - `1 = PartyInvite` (приглашение в группу / совместную игру)
 - `2 = PartyAccept` / `3 = PartyDecline`
 - `4 = CoopSignal` (зарезервировано под обмен кодом комнаты / кооп-хэндшейком в будущих версиях)
-Сервер **всегда** перезаписывает `from_peer_id` из аутентифицированной сессии, делает 1 lookup в `PeerRegistry` → `try_send` в `mpsc(32)` целевого `SessionId`, и отвечает отправителю `AckMsg` (`0=Delivered`, `2=RateLimited`, `3=TargetOffline/Rejected`). Per-session лимит: `burst = 3, refill = 1 / 5 s`. На клиенте: настройка `allow_invites: bool` + локальный `ignore_list`.
+Сервер **всегда** перезаписывает `from_peer_id`, `from_callsign` и `from_edition` из аутентифицированной записи в `PeerRegistry` (тост получателя сразу показывает «Рейнджер-6 (Steam PCR) зовёт в Мохаве» за 0 доп. запросов и без возможности спуфинга!), делает 1 lookup → `try_send` в `mpsc(32)` целевого `SessionId`, и отвечает отправителю `Ack(ack_kind=1, ref_id=signal_id, status=0|2|3)`. Per-session лимит: `burst = 3, refill = 1 / 5 s`. На клиенте: настройка `allow_invites: bool` + локальный `ignore_list`.
 
 ### 2.4 WS Close Codes (`4400..4429`)
 - `4400 BadProtocol` — backoff от `attempt >= 3` (макс. 3 попытки → стоп).
@@ -154,13 +157,14 @@ Byte 1..: MessagePack tuple payload (rmp_serde) или fixed little-endian (Ping
 
 ### 3.1 2A. Edge & Shield (`edge.rs`)
 - **Circuit Breaker `MOLO_MAX_CONNS` (по умолчанию `12 000`):** если лимит достигнут, новые коннекты получают быстрый `503 Service Unavailable` с `Retry-After` вместо того, чтобы вызвать Linux OOM-killer и уронить 10 000 живых игроков.
-- **Анти-Slowloris & CGNAT:** `Semaphore(256)` на одновременные handshakes, таймауты `5 с` (TLS / Upgrade / `Hello`), idle `90 с`; `max_established_per_ip = 24..32`, `new_conn_rate_per_ip` (`burst 12, refill 2/s`), `/v1/token` (`burst 3, refill 1/10 мин`).
+- **Анти-Slowloris, CGNAT & Anti-Spoof IP:** `Semaphore(256)` на одновременные handshakes, таймауты `5 с` (TLS / Upgrade / `Hello`), idle `90 с`; `max_established_per_ip = 24..32`, `new_conn_rate_per_ip` (`burst 12, refill 2/s`), `/v1/token` (`burst 3, refill 1/10 мин`). **Политика `remote_ip`:** по умолчанию строго `peer_addr()` сокета (чужие `X-Forwarded-For` игнорируются!); `X-Forwarded-For` учитывается **только** при явном `MOLO_TRUSTED_PROXY_CIDR`.
 - **HMAC-SHA256 Auth + PoW:** challenge привязан к IP-префиксу (`/24` IPv4, `/48` IPv6), `MOLO_POW_BITS=18` + `60s` `used_challenges` anti-replay (`cap 65 536` → `409 Conflict`). Токен `40 B` (`peer_id` CSPRNG non-zero + `issued_at` + `exp` 14–30d + `kid` 0|1 + 16B HMAC-SHA256), проверка `~200 нс` только по серверным часам, `revocation_set` в RAM + SQLite `bans`.
 - **Per-session buckets:** `SendMsg` (`burst 5, 1/2s` + 8B нормализованный text-hash за `15 с` + `<= 1` URL), `SetActivity` (`burst 3, 1/10s`), `Signal` (`burst 3, 1/5s`).
 - **Бюджет задачи `conn`:** 1 `tokio::select!`, heap `BytesMut::with_capacity(512)` (`shrink_to(1024)`), unit-тест `size_of_val(&conn_future) <= 4096`, `rustls::ServerConnection::set_buffer_limit(Some(4096))`, `mpsc(32)` + `try_send()` + `4408 SlowConsumer`.
 
 ### 3.2 2B. Realtime Hub (`hub.rs`)
 - **RAII `SessionGuard` (Correct-by-Construction):** регистрация сокета в `Hub` возвращает `SessionGuard`, который хранит `session_id`, `peer_id`, `ip_key`. При любом выходе из `conn` (нормальном, обрыве, `4408`, `4409`, даже при панике!) `Drop` гарантированно и атомарно: (1) удаляет `session_id` из `shards[sid & 15]`, (2) удаляет запись из `PeerRegistry` **только** если `active.session_id == self.sid`, (3) декрементит IP-счётчик и `active_conns`.
+- **Фиксированный allowlist каналов:** в `v0.3` ровно один публичный канал `CHANNEL_GENERAL = 0` (`MAX_CHANNELS <= 8` по конфигу). Любой неизвестный `channel_id` немедленно отклоняется (`4400` / `404`) — нулевой риск OOM от перебора `u16`.
 - **16 шардов подписчиков (`parking_lot::Mutex`, 0 `.await` под локом) + `ChannelCore`:** Subscribe вставляет в шард → снимает `head_seq`/`earliest_seq` + `<= 16` inline фреймов; Broadcast пишет в `ChannelCore` → обходит 16 шардов с `try_send`. Дыра и deadlock математически невозможны.
 - **`PeerRegistry` + 5-сек `PresenceCache`:** дубль `PeerId` вытесняет старый `SessionId` с `4409`. Один фоновый тикер раз в `5 с` строит неизменяемый `Arc<PresenceSnapshot>` — все `GET /v1/presence` читают его без локов на сокеты.
 - **1-RTT `Signal` роутер:** `PeerRegistry.get(target_peer_id)` → `shards[target_sid & 15].try_send(frame)` (~25 строк, 0 БД).
@@ -168,9 +172,9 @@ Byte 1..: MessagePack tuple payload (rmp_serde) или fixed little-endian (Ping
 ### 3.3 2C. Storage Vault & Health (`vault.rs`)
 - Выделенный OS-поток SQLite WAL (`PRAGMA journal_mode=WAL; synchronous=NORMAL; cache_size=-4096; busy_timeout=5000`).
 - Приём из `hub.rs` строго через **неблокирующий `try_send` (`sync_channel(1024)`)**. При `Full` / `ENOSPC`: `molo_storage_dropped_total++` + degraded in-memory mode (повтор раз в `10 с`, чат не тормозит).
-- Прогрев при старте: `MAX(seq)`, последние `1024` сообщений на канал, `bans`, и **5-минутное окно `(peer_id, client_msg_id)` в RAM `dedup`** (плановый `SIGTERM` не плодит дублей!).
+- Прогрев при старте: `server_epoch` (из таблицы `meta`, создаётся CSPRNG 1 раз при инициализации БД), `MAX(seq)`, последние `1024` сообщений на канал, `bans`, и **5-минутное окно `(peer_id, client_msg_id)` в RAM `dedup`** (плановый `SIGTERM` не плодит дублей!).
 - Батч-флаш раз в `1 с` или `64` сообщения; ежечасный pruning `<= 50 000` сообщений/канал (`500`/батч + `wal_checkpoint(PASSIVE)`); при `SIGTERM`: `Drain` → пауза `2 с` → flush → `wal_checkpoint(TRUNCATE)`.
-- Отдельный bind **`127.0.0.1:9100`**: `/metrics` (Prometheus text) + **`/healthz`** (проверяет отклик event-loop для `systemd WatchdogSec=30`).
+- Отдельный bind **`127.0.0.1:9100`**: `/metrics` (Prometheus text), **`/healthz`** (event-loop watchdog для `systemd WatchdogSec=30`) и **`POST /reload-tls`** (кроссплатформенный триггер `cert_store.reload_from_disk()`).
 - **RAM на 10 000 онлайн:** `<= 450 МБ` из `1024 МБ` (`sysctl`: `tcp_rmem/wmem = 4096 16384 65536`, `somaxconn = 4096`, `LimitNOFILE=65536`, `MemoryMax=850M`).
 
 ---
@@ -186,9 +190,12 @@ Byte 1..: MessagePack tuple payload (rmp_serde) или fixed little-endian (Ping
 - **Full Jitter Backoff** (`250 мс..30 с`, сброс `attempt = 0` только после `>= 10 с` стабильной сессии) + `Drain` + piggybacked keepalive `35 ± 5 с` от `last_rx` (`10 с` дедлайн на `Pong`, который заодно обновляет `online_total`/`in_game_total`).
 
 ### 4.2 3B. Local-First Engine (`actor.rs`, `state.rs`, `ui_gate.rs`)
-- **0-ms Cold Start (`net-cache.json`):** при старте лаунчера мгновенно загружаются последние 100 сообщений и `last_applied_seq` из `%LOCALAPPDATA%\MojaveWithLove\net-cache.json` (атомарно сохраняется через `atomic_write_string` раз в `30 с` если dirty и при выходе).
-- **0-ms Optimistic Send:** нажатие Enter сразу добавляет сообщение в UI со статусом `Sending` («часики»), даже во время переподключения; при `AckMsg(Ok|Dedup)` переходит в `Delivered` («галочка»). `OUTBOX_MAX_AGE_MS = 120s` (`< 300s` серверного `dedup`), старше 2 мин → ручной retry с новым `client_msg_id`.
-- **Catchup:** `<= 16` пропущенных прилетают сразу с `Welcome`; `> 16` — 1 запрос `GET /v1/channels/{id}/messages?after=...` с буферизацией live-сообщений в `pending_live: BTreeMap(64)`.
+- **0-ms Cold Start (`net-cache.json`) & URL-Scoped Token (`net-session.json`):** оба файла в `%LOCALAPPDATA%\MojaveWithLove\` привязаны к `server_url` (плюс `server_epoch` в кэше). По умолчанию `server_url: None` (override через `MOLO_NET_URL` / `config.json` / `option_env!("MOLO_DEFAULT_SERVER_URL")`) — без поднятого сервера лаунчер тихо работает в автономном режиме с `0` DNS NXDOMAIN ошибок. У `SessionToken` кастомный `Debug` → `SessionToken([REDACTED])` (исключает утечку секрета в логи).
+- **0-ms Optimistic Send & `clock_offset_ms`:** клиент считает `clock_offset_ms = welcome.server_ts_ms - local_ts_ms`, поэтому оптимистичные таймстампы не прыгают при сбитых часах Windows. Нажатие Enter сразу рисует сообщение (`Sending`), при `Ack(Ok|Dedup)` → `Delivered`. `OUTBOX_MAX_AGE_MS = 120s` (`< 300s` серверного `dedup`), старше 2 мин → ручной retry с новым `client_msg_id`.
+- **Catchup + Epoch Reset + Overflow Recovery:**
+  - Если `welcome.server_epoch != cached_epoch` ИЛИ `last_applied_seq > welcome.head_seq` (вайп БД или переключение dev↔prod) → чистый сброс `last_applied_seq = 0`, очистка локального кэша и загрузка хвоста `GET /messages?limit=50`.
+  - Если `<= 16` пропущенных → прилетают сразу с `Welcome` (0 лишних RTT).
+  - Если `> 16` → `GET /messages?after=...&limit=50` + буферизация live в `pending_live: BTreeMap(64)`. Если при ураганном флуде `pending_live` переполнился (`live_overflow = true`), клиент повторяет `GET /messages?after={new_last}` (макс. 3 итерации → прыжок к свежему хвосту `limit=50` с плашкой `Gap`) — дыра невозможна!
 - **3-режимный `UiGate`:** `Hidden / Minimized` = **`0` `app.emit`/с**; `VisibleUnfocused` (2-й монитор) = батч `500 мс`; `Focused` = 1 `net_sync_state()` при выходе из `Hidden` + батч `150 мс`.
 
 ### 4.3 3C. Thin UI Surface (`apps/launcher/src/`)
@@ -229,5 +236,24 @@ Byte 1..: MessagePack tuple payload (rmp_serde) или fixed little-endian (Ping
   4. Потеря `AckMsg` + рестарт внутри 5-мин `dedup` + `>16` HTTP catchup + `SIGHUP` cert swap под нагрузкой.
   5. Живая проверка Windows 11 + Steam FNV PCR: смена Wi-Fi (`< 400 мс`) + `live_pcr_smoke` (`601/601` файлов игры не тронуты!).
 
-### Фаза 6 — Деплой Debian 12, документация и финальное ревью
-- `99-molo-net.conf`, `molo-chat-server.service` (`WatchdogSec=30`), ACME `ECDSA P-256` с `SIGHUP` reload-хуком, обновление `docs/HANDOFF.md` и `GEMINI.md`, финальное whole-branch ревью на `pro`.
+### Фаза 6 — Деплой Debian 12, `tools/build-net.ps1`, документация и финальное ревью
+- `99-molo-net.conf`, `molo-chat-server.service` (`WatchdogSec=30`), ACME `ECDSA P-256` с `SIGHUP` / `POST /reload-tls` хуком, скрипт `tools/build-net.ps1` (`cargo test` + `clippy --all-targets -- -D warnings` + `fmt --check` для `services/Cargo.toml`), обновление `docs/HANDOFF.md` и `GEMINI.md`, финальное whole-branch ревью на `pro`.
+
+---
+
+## 6. Итог финального прогона-лабиринта (12 стыков закрыто)
+
+| # | Стык / корявость, найденная в v3 | Исправление в v3.1 |
+|---|---|---|
+| 1 | `Signal` не имел `signal_id`, а `AckMsg` костыльно перегружал `channel_id`/`seq` | Единый `Ack(ack_kind, ref_id, seq, ts_ms, status)` + `signal_id` в `Signal` |
+| 2 | Получатель `Signal` получал только `from_peer_id` и не знал имя/издание для тоста | Сервер подставляет доверенные `from_callsign` + `from_edition` из `PeerRegistry` |
+| 3 | Двусторонние `Ping/Pong` + отсутствие `server_ts_ms` (прыжки часов в Optimistic UI) | Строго `C→S Ping` / `S→C Pong`; `server_ts_ms` в `Welcome` (`clock_offset_ms`) |
+| 4 | `GET /messages` и `GET /presence` без Bearer Auth → SQLite DoS и скрейпинг без PoW | Обязательный `Bearer` HMAC (~200 нс) + per-peer лимит + `Semaphore(4)` на SQLite read |
+| 5 | Не было лимита на HTTP body (`POST /token`) и политики `X-Forwarded-For` | `MAX_HTTP_BODY_BYTES = 1024`, `MAX_HTTP_HEADERS = 24`, `peer_addr()` по умолчанию |
+| 6 | Неоднозначность `?after=&before=` одновременно и поведение на первом старте | 3 взаимоисключающих режима (`tail` / `after` / `before`, оба вместе → `400`) |
+| 7 | `last_applied_seq > head_seq` после вайпа БД / смены сервера навсегда морозил чат | `server_epoch` (из SQLite `meta`) в `Welcome` → чистый сброс + загрузка хвоста |
+| 8 | Переполнение `pending_live(64)` при флуде во время HTTP catchup создавало дыру | `live_overflow` добор (макс. 3 раунда → свежий хвост + `Gap`) |
+| 9 | Незафиксированный allowlist `channel_id` → риск OOM на 65 535 каналах | Жёсткий allowlist (`CHANNEL_GENERAL = 0`, `MAX_CHANNELS <= 8`, остальные → `4400`/`404`) |
+| 10 | `SIGHUP` не компилируется на Windows 11 (сломал бы `cargo test` на dev-машине) | Кроссплатформенный `cert_store.reload_from_disk()` (`#[cfg(unix)] SIGHUP` + `POST /reload-tls` + hourly mtime) |
+| 11 | Дефолтный несуществующий URL давал бы DNS NXDOMAIN ошибки; риск утечки токена в лог | Дефолт `server_url: None` (тихий автономный режим), URL-scoped файлы, `Debug([REDACTED])` |
+| 12 | `services/Cargo.toml` не проверялся единым build-скриптом | Добавлен `tools/build-net.ps1` (`test` + `clippy -D warnings` + `fmt --check`) в Фазу 6 |
