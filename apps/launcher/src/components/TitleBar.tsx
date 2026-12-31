@@ -41,7 +41,7 @@ export function TitleBar({ bridge, chatOpen, onToggleChat }: TitleBarProps) {
           className="win-btn"
           aria-label={RU.window.minimize}
           title={RU.window.minimize}
-          onClick={() => void minimizeWindow()}
+          onClick={() => void minimizeWindow().catch(() => {})}
         >
           ─
         </button>
@@ -50,7 +50,7 @@ export function TitleBar({ bridge, chatOpen, onToggleChat }: TitleBarProps) {
           className="win-btn"
           aria-label={RU.window.maximize}
           title={RU.window.maximize}
-          onClick={() => void toggleMaximizeWindow()}
+          onClick={() => void toggleMaximizeWindow().catch(() => {})}
         >
           □
         </button>
@@ -59,7 +59,7 @@ export function TitleBar({ bridge, chatOpen, onToggleChat }: TitleBarProps) {
           className="win-btn close"
           aria-label={RU.window.close}
           title={RU.window.close}
-          onClick={() => void closeWindow()}
+          onClick={() => void closeWindow().catch(() => {})}
         >
           ✕
         </button>

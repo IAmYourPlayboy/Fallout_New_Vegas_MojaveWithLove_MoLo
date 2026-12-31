@@ -134,6 +134,7 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
                         "Received CoreHello: pid={} edition={} sha256={} laa={} xnvse={}",
                         h.pid, h.edition, h.exe_sha256, h.is_laa_4gb, h.xnvse_active
                     );
+                    assert_eq!(h.core_version, "0.2.0");
                     assert_eq!(h.edition, "SteamPCR");
                     assert_eq!(h.exe_sha256, KNOWN_STEAM_PCR_SHA256);
                     assert!(

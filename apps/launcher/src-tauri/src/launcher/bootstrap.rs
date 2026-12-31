@@ -356,6 +356,7 @@ mod tests {
             exe_size_bytes: 16_549_392,
             exe_sha256: "a".repeat(64),
             is_laa_4gb: laa,
+            is_custom: false,
             xnvse: XnvseInfo {
                 installed: false,
                 loader_present: false,

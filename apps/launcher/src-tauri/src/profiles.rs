@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::atomic_write_string;
+use crate::config::{atomic_write_string, validate_safe_single_segment_id};
 use crate::error::MoLoError;
 
 const DEFAULT_PROFILE_NAME: &str = "Стандартный";
@@ -194,6 +194,7 @@ pub fn update_profile(
 }
 
 pub fn delete_profile(data_dir: &Path, profile_id: &str) -> Result<ProfilesState, MoLoError> {
+    validate_safe_single_segment_id(profile_id, "профиля")?;
     let mut state = load_or_seed_profiles(data_dir)?;
     if state.profiles.len() <= 1 {
         return Err(MoLoError::Validation(
@@ -246,6 +247,7 @@ pub fn write_profile_runtime_config(
     data_dir: &Path,
     profile: &MoLoProfile,
 ) -> Result<PathBuf, MoLoError> {
+    validate_safe_single_segment_id(&profile.id, "профиля")?;
     let path = data_dir
         .join("profiles")
         .join(&profile.id)
@@ -333,5 +335,13 @@ mod tests {
         let after_del = delete_profile(tmp.path(), &created.id).expect("delete ok");
         assert_eq!(after_del.profiles.len(), 1);
         assert_eq!(after_del.active_profile_id, default_id);
+
+        // Unsafe profile_id values must be rejected before any filesystem join
+        for bad in [".", "..", "C:evil", "..\\evil", "a:ads"] {
+            assert!(delete_profile(tmp.path(), bad).is_err());
+            let mut bad_prof = updated.clone();
+            bad_prof.id = bad.to_string();
+            assert!(write_profile_runtime_config(tmp.path(), &bad_prof).is_err());
+        }
     }
 }

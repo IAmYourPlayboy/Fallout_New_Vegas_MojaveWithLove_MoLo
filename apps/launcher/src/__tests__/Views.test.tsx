@@ -82,6 +82,7 @@ const pcrInstallation: GameInstallation = {
   exe_size_bytes: 16549392,
   exe_sha256: "40d5a7c967a1ec5df1dc19c25f8df3ca74480aa95e8755171567f1129a3001fa",
   is_laa_4gb: false,
+  is_custom: false,
   xnvse: {
     installed: false,
     loader_present: false,
@@ -326,17 +327,25 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     expect(mockRestoreIni).toHaveBeenCalledWith("ini-backup-1700000000000");
   });
 
-  it("displays read-only plugins table and removes a custom installation path", async () => {
+  it("displays read-only plugins table, hides remove for auto-discovered, and removes custom installations", async () => {
     const user = userEvent.setup();
-    render(<App />);
+    const { unmount } = render(<App />);
 
     await user.click(screen.getByRole("button", { name: /^Плагины и данные$/i }));
     expect(await screen.findByText("FalloutNV.esm")).toBeInTheDocument();
     expect(screen.getByText("FalloutNV_lang.esp")).toBeInTheDocument();
     expect(screen.getByText("OptionalMod.esp")).toBeInTheDocument();
     expect(screen.getAllByText(/Только чтение/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Найдена автоматически/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Убрать из списка/i })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Убрать из списка/i }));
+    unmount();
+
+    mockDiscover.mockResolvedValue([{ ...pcrInstallation, is_custom: true }]);
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^Плагины и данные$/i }));
+    const removeBtn = await screen.findByRole("button", { name: /Убрать из списка/i });
+    await user.click(removeBtn);
     expect(mockRemoveCustom).toHaveBeenCalledWith(pcrInstallation.install_path);
   });
 
@@ -400,10 +409,15 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     await user.click(screen.getByRole("button", { name: /^Диагностика и логи$/i }));
 
     const pingBtn = await screen.findByRole("button", { name: /Ping движок/i });
+    // Simulate real Tauri runtime where BOTH bridge:pong event AND invoke result arrive with same nonce
+    act(() => {
+      capturedListeners?.onPong({ nonce: "p1", rtt_ms: 2, core_uptime_ms: 1000 });
+    });
     await user.click(pingBtn);
     await user.click(pingBtn);
 
-    // Average of 2 and 6 is 4
+    // Nonce "p1" must be deduplicated -> exactly 2 samples (2ms & 6ms), average = 4ms
+    expect(await screen.findByText(/Замеров: 2/i)).toBeInTheDocument();
     expect(await screen.findByText(/4 мс/i)).toBeInTheDocument();
 
     // Search filter hides non-matching log

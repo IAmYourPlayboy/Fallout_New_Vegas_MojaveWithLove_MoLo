@@ -97,7 +97,7 @@ pub async fn add_custom_installation(
 ) -> Result<GameInstallation, String> {
     let normalized_display = path.trim().trim_end_matches(['\\', '/']).to_string();
     let pb = PathBuf::from(&normalized_display);
-    let inst = inspect_installation(&pb, None).map_err(|e| e.to_string())?;
+    let mut inst = inspect_installation(&pb, None).map_err(|e| e.to_string())?;
     let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
     let target_key = normalize_windows_path_key(&normalized_display);
     if !cfg
@@ -109,6 +109,9 @@ pub async fn add_custom_installation(
         save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
     }
     let refreshed = discover_all(&cfg.custom_paths);
+    if let Some(found) = refreshed.iter().find(|i| i.id == inst.id) {
+        inst = found.clone();
+    }
     *state.installations_cache.lock().await = refreshed;
     Ok(inst)
 }
@@ -285,8 +288,13 @@ pub async fn launch_game(
         },
     );
 
-    let profiles_state =
-        profiles::load_or_seed_profiles(&state.data_dir).map_err(|e| e.to_string())?;
+    let profiles_state = match profiles::load_or_seed_profiles(&state.data_dir) {
+        Ok(st) => st,
+        Err(err) => {
+            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+            return Err(err.to_string());
+        }
+    };
     let selected_profile = profile_id
         .as_deref()
         .and_then(|pid| profiles_state.profiles.iter().find(|p| p.id == pid))

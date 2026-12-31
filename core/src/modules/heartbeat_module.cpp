@@ -13,7 +13,7 @@ CoreHeartbeatModule::~CoreHeartbeatModule() {
 }
 
 ModuleInfo CoreHeartbeatModule::GetInfo() const {
-    return ModuleInfo{"CoreHeartbeat", "0.1.0", true};
+    return ModuleInfo{"CoreHeartbeat", "0.2.0", true};
 }
 
 uint64_t CoreHeartbeatModule::UptimeMs() const noexcept {
@@ -35,37 +35,6 @@ bool CoreHeartbeatModule::OnAttach(CoreContext& ctx) {
 
     ctx_->Ipc().SetMessageHandler([this](std::string_view raw) { HandleIncomingMessage(raw); });
 
-    // Send CoreHello immediately with host fingerprint and registered modules
-    nlohmann::json mods = nlohmann::json::array();
-    auto statuses = ctx_->ModuleStatuses();
-    if (statuses.empty()) {
-        mods.push_back({{"id", "CoreHeartbeat"}, {"version", "0.1.0"}, {"status", "active"}});
-    } else {
-        for (const auto& m : statuses) {
-            const std::string st = (m.id == "CoreHeartbeat") ? "active" : m.status;
-            mods.push_back({{"id", m.id}, {"version", m.version}, {"status", st}});
-        }
-    }
-
-    const auto& h = ctx_->Host();
-    const nlohmann::json hello = {
-        {"v", 1},
-        {"type", "CoreHello"},
-        {"ts_ms", NowUnixMs()},
-        {"payload",
-         {
-             {"pid", h.pid},
-             {"core_version", h.core_version},
-             {"edition", h.edition},
-             {"exe_sha256", h.exe_sha256},
-             {"is_laa_4gb", h.is_laa_4gb},
-             {"xnvse_active", h.xnvse_active},
-             {"modules", mods},
-         }},
-    };
-    ctx_->Ipc().SendJson(hello.dump());
-    ctx_->Logger().Log("info", "CoreHeartbeat", "Sent CoreHello over IPC bridge");
-
     running_.store(true, std::memory_order_release);
     worker_ = std::thread(&CoreHeartbeatModule::HeartbeatLoop, this);
     return true;
@@ -83,15 +52,6 @@ void CoreHeartbeatModule::OnDetach() {
     }
     if (worker_.joinable()) {
         worker_.join();
-    }
-    if (ctx_ != nullptr && ctx_->Ipc().IsConnected()) {
-        const nlohmann::json bye = {
-            {"v", 1},
-            {"type", "CoreShutdown"},
-            {"ts_ms", NowUnixMs()},
-            {"payload", {{"reason", "process_detach"}}},
-        };
-        ctx_->Ipc().SendJson(bye.dump());
     }
 }
 

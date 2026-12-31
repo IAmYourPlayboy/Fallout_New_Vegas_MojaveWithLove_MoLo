@@ -258,7 +258,7 @@ void CoreRuntime::RequestShutdown() {
 void CoreRuntime::Run() {
     HostInfo host;
     host.pid = ::GetCurrentProcessId();
-    host.core_version = "0.1.0";
+    host.core_version = "0.2.0";
     host.exe_path_utf8 = GetCurrentExePathUtf8();
     host.data_dir_utf8 = GetEnvUtf8(L"MOLO_DATA_DIR");
     if (host.data_dir_utf8.empty()) {
@@ -370,8 +370,63 @@ void CoreRuntime::Run() {
     ModuleHost module_host(ctx);
     ctx.BindHost(&module_host);
 
+    const auto runtime_start = std::chrono::steady_clock::now();
     module_host.Register(std::make_unique<CoreHeartbeatModule>());
     module_host.AttachAll(runtime_cfg);
+
+    const bool heartbeat_enabled = runtime_cfg.IsModuleEnabled("CoreHeartbeat", true);
+    if (!heartbeat_enabled) {
+        ipc_client.SetMessageHandler([&ipc_client, runtime_start](std::string_view raw) {
+            try {
+                const auto doc = nlohmann::json::parse(raw);
+                if (!doc.is_object() || doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
+                    return;
+                }
+                const auto& p = doc.at("payload");
+                const auto elapsed_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - runtime_start)
+                        .count());
+                const nlohmann::json pong = {
+                    {"v", 1},
+                    {"type", "Pong"},
+                    {"ts_ms", CurrentUnixMs()},
+                    {"payload",
+                     {
+                         {"nonce", p.at("nonce").get<std::string>()},
+                         {"sent_ts_ms", p.at("sent_ts_ms").get<uint64_t>()},
+                         {"core_uptime_ms", elapsed_ms},
+                     }},
+                };
+                ipc_client.SendJson(pong.dump());
+            } catch (...) {
+            }
+        });
+    }
+
+    if (ipc_client.IsConnected()) {
+        nlohmann::json mods = nlohmann::json::array();
+        for (const auto& m : module_host.Statuses()) {
+            mods.push_back({{"id", m.id}, {"version", m.version}, {"status", m.status}});
+        }
+        const nlohmann::json hello = {
+            {"v", 1},
+            {"type", "CoreHello"},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload",
+             {
+                 {"pid", host.pid},
+                 {"core_version", host.core_version},
+                 {"edition", host.edition},
+                 {"exe_sha256", host.exe_sha256},
+                 {"is_laa_4gb", host.is_laa_4gb},
+                 {"xnvse_active", host.xnvse_active},
+                 {"modules", mods},
+             }},
+        };
+        ipc_client.SendJson(hello.dump());
+        logger.Log("info", "MoLo.Core", "Sent CoreHello over IPC bridge");
+    }
 
     HANDLE shutdown_ev = g_shutdown_event.load(std::memory_order_acquire);
     if (shutdown_ev != nullptr && !g_shutdown_requested.load(std::memory_order_acquire)) {
@@ -379,6 +434,16 @@ void CoreRuntime::Run() {
     }
 
     module_host.DetachAll();
+    ipc_client.SetMessageHandler(nullptr);
+    if (ipc_client.IsConnected()) {
+        const nlohmann::json bye = {
+            {"v", 1},
+            {"type", "CoreShutdown"},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload", {{"reason", "process_detach"}}},
+        };
+        ipc_client.SendJson(bye.dump());
+    }
     ipc_client.Disconnect();
 }
 

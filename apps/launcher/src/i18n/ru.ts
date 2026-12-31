@@ -39,6 +39,7 @@ export const RU = {
     rescan: "Пересканировать",
     addFolder: "Добавить папку",
     removeFolder: "Убрать из списка",
+    autoDiscoveredBadge: "Найдена автоматически",
     pickFolderTitle: "Выберите папку с Fallout: New Vegas",
     empty:
       "Копии Fallout: New Vegas не найдены. Укажите папку с FalloutNV.exe вручную.",
@@ -81,8 +82,8 @@ export const RU = {
       error: "Error (только ошибки)",
     },
     modulesHeading: "Модули ядра MoLo.Core.dll",
-    extraArgsLabel: "Дополнительные аргументы (по одному на строку)",
-    extraArgsPlaceholder: "-windowed",
+    extraArgsLabel: "Дополнительные аргументы запуска (резерв для v0.3)",
+    extraArgsPlaceholder: "Будет подключено в v0.3",
     launchStats: (count: number, lastUnixMs: number | null): string => {
       if (lastUnixMs === null) {
         return `Запусков: ${count} · ещё не запускался`;

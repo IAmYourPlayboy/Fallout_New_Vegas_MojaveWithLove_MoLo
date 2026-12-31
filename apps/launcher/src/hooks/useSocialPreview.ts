@@ -131,9 +131,15 @@ export function useSocialPreview(
       return RU.companions.statusHidden;
     }
     if (bridge.state === "connected") {
-      const editionText = selectedInstallation
-        ? RU.editionShort(selectedInstallation.edition)
-        : bridge.hello?.edition ?? "FNV";
+      const rawEdition = bridge.hello?.edition ?? selectedInstallation?.edition ?? "Unknown";
+      const editionText =
+        rawEdition === "SteamPCR" ||
+        rawEdition === "SteamWW" ||
+        rawEdition === "GOG" ||
+        rawEdition === "Epic" ||
+        rawEdition === "Unknown"
+          ? RU.editionShort(rawEdition)
+          : rawEdition;
       return RU.companions.statusInMojave(editionText, bridge.pid);
     }
     return RU.companions.statusInLauncher;

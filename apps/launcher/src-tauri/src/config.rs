@@ -81,7 +81,21 @@ pub fn validate_social_profile(
     })
 }
 
-pub fn atomic_write_string(path: &Path, content: &str) -> Result<(), MoLoError> {
+pub fn validate_safe_single_segment_id(id: &str, label: &str) -> Result<(), MoLoError> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(MoLoError::Validation(format!(
+            "Некорректный идентификатор {label}."
+        )));
+    }
+    Ok(())
+}
+
+pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), MoLoError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -138,6 +152,10 @@ pub fn atomic_write_string(path: &Path, content: &str) -> Result<(), MoLoError> 
     }
 
     Ok(())
+}
+
+pub fn atomic_write_string(path: &Path, content: &str) -> Result<(), MoLoError> {
+    atomic_write_bytes(path, content.as_bytes())
 }
 
 pub fn load_config(data_dir: &Path) -> Result<LauncherConfig, MoLoError> {

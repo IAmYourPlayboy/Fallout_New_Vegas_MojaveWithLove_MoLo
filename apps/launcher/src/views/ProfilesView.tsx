@@ -282,6 +282,7 @@ export function ProfilesView({
                   id="edit-profile-args"
                   className="textarea"
                   value={editExtraArgs}
+                  disabled
                   onChange={(e) => setEditExtraArgs(e.target.value)}
                   placeholder={RU.profiles.extraArgsPlaceholder}
                 />

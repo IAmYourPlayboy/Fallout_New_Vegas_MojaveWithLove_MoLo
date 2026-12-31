@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   addCustomInstallation,
@@ -63,8 +63,21 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
   const [pingSamples, setPingSamples] = useState<number[]>([]);
   const [pinging, setPinging] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const seenPingNoncesRef = useRef<Set<string>>(new Set());
 
-  const appendPingSample = useCallback((rttMs: number) => {
+  const appendPingSample = useCallback((nonce: string, rttMs: number) => {
+    if (nonce.length > 0) {
+      if (seenPingNoncesRef.current.has(nonce)) {
+        return;
+      }
+      seenPingNoncesRef.current.add(nonce);
+      if (seenPingNoncesRef.current.size > 64) {
+        const first = seenPingNoncesRef.current.values().next().value;
+        if (first !== undefined) {
+          seenPingNoncesRef.current.delete(first);
+        }
+      }
+    }
     setPingSamples((prev) => [...prev.slice(-(MAX_PING_SAMPLES - 1)), rttMs]);
   }, []);
 
@@ -130,7 +143,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
       },
       onPong: (pong) => {
         receivedLiveEvent = true;
-        appendPingSample(pong.rtt_ms);
+        appendPingSample(pong.nonce, pong.rtt_ms);
       },
     }).then((fn) => {
       if (!active) {
@@ -192,6 +205,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         return;
       }
       setActionError(null);
+      seenPingNoncesRef.current.clear();
       setPingSamples([]);
       setBridge({
         state: "launching",
@@ -226,7 +240,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
     setActionError(null);
     try {
       const res = await pingEngine();
-      appendPingSample(res.rtt_ms);
+      appendPingSample(res.nonce, res.rtt_ms);
     } catch (err) {
       setActionError(String(err));
     } finally {

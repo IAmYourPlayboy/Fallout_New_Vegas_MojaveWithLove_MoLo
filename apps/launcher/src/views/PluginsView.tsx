@@ -86,15 +86,19 @@ export function PluginsView({
                 </div>
                 <div className="muted mono">{selectedInstallation.install_path}</div>
               </div>
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={() =>
-                  void onRemoveInstallation(selectedInstallation.install_path)
-                }
-              >
-                {RU.installations.removeFolder}
-              </button>
+              {selectedInstallation.is_custom ? (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() =>
+                    void onRemoveInstallation(selectedInstallation.install_path)
+                  }
+                >
+                  {RU.installations.removeFolder}
+                </button>
+              ) : (
+                <span className="badge">{RU.installations.autoDiscoveredBadge}</span>
+              )}
             </div>
 
             <div className="panel-header">

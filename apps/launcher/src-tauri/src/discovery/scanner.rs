@@ -89,6 +89,8 @@ pub struct GameInstallation {
     pub exe_size_bytes: u64,
     pub exe_sha256: String,
     pub is_laa_4gb: bool,
+    #[serde(default)]
+    pub is_custom: bool,
     pub xnvse: XnvseInfo,
     pub capabilities: Capabilities,
     pub health_checks: Vec<HealthCheck>,
@@ -403,6 +405,7 @@ pub fn inspect_installation(
         exe_size_bytes,
         exe_sha256,
         is_laa_4gb,
+        is_custom: false,
         xnvse,
         capabilities,
         health_checks,
@@ -614,7 +617,13 @@ fn collect_system_candidates() -> Vec<(PathBuf, Option<Edition>)> {
 }
 
 pub fn discover_all(custom_paths: &[PathBuf]) -> Vec<GameInstallation> {
-    let mut candidates = collect_system_candidates();
+    let system_candidates = collect_system_candidates();
+    let system_keys: HashSet<String> = system_candidates
+        .iter()
+        .map(|(p, _)| canonical_path_key(p))
+        .collect();
+
+    let mut candidates = system_candidates;
     for p in custom_paths {
         candidates.push((p.clone(), None));
     }
@@ -622,7 +631,9 @@ pub fn discover_all(custom_paths: &[PathBuf]) -> Vec<GameInstallation> {
     let unique = deduplicate_paths(candidates);
     let mut found = Vec::new();
     for (path, hint) in unique {
-        if let Ok(inst) = inspect_installation(&path, hint) {
+        if let Ok(mut inst) = inspect_installation(&path, hint) {
+            let key = canonical_path_key(&path);
+            inst.is_custom = !system_keys.contains(&key);
             found.push(inst);
         }
     }

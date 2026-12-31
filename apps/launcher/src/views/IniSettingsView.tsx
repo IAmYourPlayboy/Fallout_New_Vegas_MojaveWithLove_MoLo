@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import type { GameIniSettings, IniReadResponse } from "../api/tauri";
 import { RU } from "../i18n/ru";
 
@@ -40,6 +42,39 @@ export function IniSettingsView({
   onReload,
   onRestore,
 }: IniSettingsViewProps) {
+  const [widthText, setWidthText] = useState<string>(String(draft.width));
+  const [heightText, setHeightText] = useState<string>(String(draft.height));
+  const [worldFovText, setWorldFovText] = useState<string>(String(draft.world_fov));
+  const [fpFovText, setFpFovText] = useState<string>(String(draft.first_person_fov));
+
+  useEffect(() => {
+    setWidthText(String(draft.width));
+  }, [draft.width]);
+  useEffect(() => {
+    setHeightText(String(draft.height));
+  }, [draft.height]);
+  useEffect(() => {
+    setWorldFovText(String(draft.world_fov));
+  }, [draft.world_fov]);
+  useEffect(() => {
+    setFpFovText(String(draft.first_person_fov));
+  }, [draft.first_person_fov]);
+
+  const handleNumericChange = (
+    raw: string,
+    setText: (v: string) => void,
+    field: "width" | "height" | "world_fov" | "first_person_fov",
+  ) => {
+    setText(raw);
+    if (raw.trim().length === 0) {
+      return;
+    }
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      onUpdateDraft(field, parsed);
+    }
+  };
+
   return (
     <>
       <div className="page-header">
@@ -128,10 +163,11 @@ export function IniSettingsView({
                   id="ini-width"
                   type="number"
                   className="input mono"
-                  value={draft.width}
+                  value={widthText}
                   min={640}
                   max={7680}
-                  onChange={(e) => onUpdateDraft("width", Number(e.target.value) || 1920)}
+                  onChange={(e) => handleNumericChange(e.target.value, setWidthText, "width")}
+                  onBlur={() => setWidthText(String(draft.width))}
                 />
               </div>
               <div className="field">
@@ -142,10 +178,11 @@ export function IniSettingsView({
                   id="ini-height"
                   type="number"
                   className="input mono"
-                  value={draft.height}
+                  value={heightText}
                   min={480}
                   max={4320}
-                  onChange={(e) => onUpdateDraft("height", Number(e.target.value) || 1080)}
+                  onChange={(e) => handleNumericChange(e.target.value, setHeightText, "height")}
+                  onBlur={() => setHeightText(String(draft.height))}
                 />
               </div>
             </div>
@@ -160,12 +197,13 @@ export function IniSettingsView({
                   type="number"
                   step="1"
                   className="input mono"
-                  value={draft.world_fov}
+                  value={worldFovText}
                   min={55}
                   max={120}
                   onChange={(e) =>
-                    onUpdateDraft("world_fov", Number(e.target.value) || 75)
+                    handleNumericChange(e.target.value, setWorldFovText, "world_fov")
                   }
+                  onBlur={() => setWorldFovText(String(draft.world_fov))}
                 />
               </div>
               <div className="field">
@@ -177,12 +215,13 @@ export function IniSettingsView({
                   type="number"
                   step="1"
                   className="input mono"
-                  value={draft.first_person_fov}
+                  value={fpFovText}
                   min={45}
                   max={110}
                   onChange={(e) =>
-                    onUpdateDraft("first_person_fov", Number(e.target.value) || 55)
+                    handleNumericChange(e.target.value, setFpFovText, "first_person_fov")
                   }
+                  onBlur={() => setFpFovText(String(draft.first_person_fov))}
                 />
               </div>
             </div>

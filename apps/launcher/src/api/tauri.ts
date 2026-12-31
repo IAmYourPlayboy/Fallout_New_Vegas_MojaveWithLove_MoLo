@@ -37,6 +37,7 @@ export interface GameInstallation {
   exe_size_bytes: number;
   exe_sha256: string;
   is_laa_4gb: boolean;
+  is_custom: boolean;
   xnvse: XnvseInfo;
   capabilities: Capabilities;
   health_checks: HealthCheck[];

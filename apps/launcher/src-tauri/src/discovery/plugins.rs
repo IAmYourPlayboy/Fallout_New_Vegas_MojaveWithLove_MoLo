@@ -37,21 +37,30 @@ pub fn default_plugins_txt_path() -> Option<PathBuf> {
 
 fn parse_plugins_txt(path: &Path) -> HashMap<String, usize> {
     let mut active = HashMap::new();
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(bytes) = fs::read(path) else {
         return active;
     };
+    let raw = String::from_utf8_lossy(&bytes);
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let mut idx = 0usize;
+    let mut names: Vec<String> = Vec::new();
     for line in clean.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if let std::collections::hash_map::Entry::Vacant(e) = active.entry(lower) {
-            e.insert(idx);
-            idx += 1;
+        if !names.contains(&lower) {
+            names.push(lower);
         }
+    }
+    // Reserve index 0 for FalloutNV.esm even if omitted from plugins.txt
+    let start_idx = if names.iter().any(|n| n == "falloutnv.esm") {
+        0usize
+    } else {
+        1usize
+    };
+    for (idx, lower) in (start_idx..).zip(names) {
+        active.insert(lower, idx);
     }
     active
 }
@@ -185,5 +194,34 @@ mod tests {
             .expect("custom");
         assert!(!custom.is_active);
         assert_eq!(custom.load_order_index, None);
+    }
+
+    #[test]
+    fn reserves_index_zero_for_implicit_falloutnv_esm_and_handles_non_utf8_plugins_txt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("Data");
+        fs::create_dir_all(&data).expect("mkdir");
+        fs::write(data.join("FalloutNV.esm"), b"123").expect("base");
+        fs::write(data.join("FalloutNV_lang.esp"), b"123").expect("lang");
+
+        let ptxt = tmp.path().join("plugins.txt");
+        // Omit FalloutNV.esm and include raw CP1251 comment bytes
+        fs::write(
+            &ptxt,
+            b"# \xCA\xEE\xEC\xEC\xE5\xED\xF2\r\nFalloutNV_lang.esp\r\n",
+        )
+        .expect("ptxt");
+
+        let entries = list_plugins_for_dir(tmp.path(), Some(&ptxt)).expect("list ok");
+        let base = entries
+            .iter()
+            .find(|e| e.filename == "FalloutNV.esm")
+            .expect("base");
+        let lang = entries
+            .iter()
+            .find(|e| e.filename == "FalloutNV_lang.esp")
+            .expect("lang");
+        assert_eq!(base.load_order_index, Some(0));
+        assert_eq!(lang.load_order_index, Some(1));
     }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::atomic_write_string;
+use crate::config::{atomic_write_bytes, validate_safe_single_segment_id};
 use crate::discovery::resolve_documents_dir;
 use crate::error::MoLoError;
 use crate::launcher::bootstrap::now_unix_ms;
@@ -275,6 +275,15 @@ fn create_backup_if_any(ini_dir: &Path, data_dir: &Path) -> Result<(), MoLoError
     Ok(())
 }
 
+fn bytes_to_latin1(bytes: &[u8]) -> String {
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    clean.iter().map(|&b| char::from(b)).collect()
+}
+
+fn latin1_to_bytes(s: &str) -> Vec<u8> {
+    s.chars().map(|c| c as u8).collect()
+}
+
 pub fn read_game_ini_in_dir(ini_dir: &Path, data_dir: &Path) -> Result<IniReadResponse, MoLoError> {
     let ini_path = ini_dir.join("Fallout.ini");
     let prefs_path = ini_dir.join("FalloutPrefs.ini");
@@ -282,12 +291,12 @@ pub fn read_game_ini_in_dir(ini_dir: &Path, data_dir: &Path) -> Result<IniReadRe
     let fallout_prefs_present = prefs_path.is_file();
 
     let ini_raw = if fallout_ini_present {
-        fs::read_to_string(&ini_path).unwrap_or_default()
+        bytes_to_latin1(&fs::read(&ini_path)?)
     } else {
         String::new()
     };
     let prefs_raw = if fallout_prefs_present {
-        fs::read_to_string(&prefs_path).unwrap_or_default()
+        bytes_to_latin1(&fs::read(&prefs_path)?)
     } else {
         String::new()
     };
@@ -320,22 +329,23 @@ pub fn save_game_ini_in_dir(
         ));
     }
 
-    create_backup_if_any(ini_dir, data_dir)?;
-    fs::create_dir_all(ini_dir)?;
-
     let ini_path = ini_dir.join("Fallout.ini");
     let prefs_path = ini_dir.join("FalloutPrefs.ini");
 
+    // Read raw bytes via lossless 1:1 Latin-1 mapping so both UTF-8 and Windows-1251 comments survive intact
     let mut ini_content = if ini_path.is_file() {
-        fs::read_to_string(&ini_path)?
+        bytes_to_latin1(&fs::read(&ini_path)?)
     } else {
         String::new()
     };
     let mut prefs_content = if prefs_path.is_file() {
-        fs::read_to_string(&prefs_path)?
+        bytes_to_latin1(&fs::read(&prefs_path)?)
     } else {
         String::new()
     };
+
+    create_backup_if_any(ini_dir, data_dir)?;
+    fs::create_dir_all(ini_dir)?;
 
     ini_content = set_ini_key(
         &ini_content,
@@ -384,6 +394,13 @@ pub fn save_game_ini_in_dir(
             "fForegroundMouseAccelTop",
             "0.0250",
         );
+        ini_content = set_ini_key(
+            &ini_content,
+            "Controls",
+            "fForegroundMouseAccelFactor",
+            "0.0050",
+        );
+        ini_content = set_ini_key(&ini_content, "Controls", "fForegroundMouseBase", "0.0000");
     }
 
     prefs_content = set_ini_key(
@@ -411,8 +428,8 @@ pub fn save_game_ini_in_dir(
         if settings.vsync { "1" } else { "0" },
     );
 
-    atomic_write_string(&ini_path, &ini_content)?;
-    atomic_write_string(&prefs_path, &prefs_content)?;
+    atomic_write_bytes(&ini_path, &latin1_to_bytes(&ini_content))?;
+    atomic_write_bytes(&prefs_path, &latin1_to_bytes(&prefs_content))?;
 
     read_game_ini_in_dir(ini_dir, data_dir)
 }
@@ -422,15 +439,7 @@ pub fn restore_ini_backup_in_dir(
     data_dir: &Path,
     backup_id: &str,
 ) -> Result<IniReadResponse, MoLoError> {
-    if backup_id.is_empty()
-        || backup_id.contains("..")
-        || backup_id.contains('\\')
-        || backup_id.contains('/')
-    {
-        return Err(MoLoError::Validation(
-            "Некорректный идентификатор резервной копии INI.".to_string(),
-        ));
-    }
+    validate_safe_single_segment_id(backup_id, "резервной копии INI")?;
     let backup_dir = backups_root(data_dir).join(backup_id);
     if !backup_dir.is_dir() {
         return Err(MoLoError::Validation(format!(
@@ -441,12 +450,12 @@ pub fn restore_ini_backup_in_dir(
     let bak_ini = backup_dir.join("Fallout.ini");
     let bak_prefs = backup_dir.join("FalloutPrefs.ini");
     if bak_ini.is_file() {
-        let raw = fs::read_to_string(&bak_ini)?;
-        atomic_write_string(&ini_dir.join("Fallout.ini"), &raw)?;
+        let bytes = fs::read(&bak_ini)?;
+        atomic_write_bytes(&ini_dir.join("Fallout.ini"), &bytes)?;
     }
     if bak_prefs.is_file() {
-        let raw = fs::read_to_string(&bak_prefs)?;
-        atomic_write_string(&ini_dir.join("FalloutPrefs.ini"), &raw)?;
+        let bytes = fs::read(&bak_prefs)?;
+        atomic_write_bytes(&ini_dir.join("FalloutPrefs.ini"), &bytes)?;
     }
     read_game_ini_in_dir(ini_dir, data_dir)
 }
@@ -526,5 +535,65 @@ mod tests {
             fs::read_to_string(ini_dir.join("FalloutPrefs.ini")).expect("read"),
             orig_prefs
         );
+    }
+
+    #[test]
+    fn preserves_cp1251_bytes_resets_mouse_accel_and_blocks_unsafe_backup_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ini_dir = tmp.path().join("ini");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&ini_dir).expect("mkdir");
+
+        // Raw Windows-1251 comment bytes (non-UTF-8)
+        let cp1251_comment: &[u8] = b"; \xCA\xEE\xEC\xEC\xE5\xED\xF2\xE0\xF0\xE8\xE9 CP1251\r\n";
+        let mut orig_bytes = Vec::new();
+        orig_bytes.extend_from_slice(cp1251_comment);
+        orig_bytes.extend_from_slice(b"[Display]\r\nfDefaultWorldFOV=75.0\r\n");
+        fs::write(ini_dir.join("Fallout.ini"), &orig_bytes).expect("write cp1251");
+
+        let mut desired = GameIniSettings {
+            world_fov: 90.0,
+            disable_mouse_accel: true,
+            ..Default::default()
+        };
+        let saved = save_game_ini_in_dir(&ini_dir, &data_dir, &desired).expect("save cp1251 ok");
+        assert_eq!(saved.settings.world_fov, 90.0);
+        assert!(saved.settings.disable_mouse_accel);
+
+        let updated_bytes = fs::read(ini_dir.join("Fallout.ini")).expect("read bytes");
+        assert!(updated_bytes.starts_with(cp1251_comment));
+
+        // Toggling disable_mouse_accel back to false must restore all 4 keys
+        desired.disable_mouse_accel = false;
+        let _ = save_game_ini_in_dir(&ini_dir, &data_dir, &desired).expect("reset accel ok");
+        let reset_text = bytes_to_latin1(&fs::read(ini_dir.join("Fallout.ini")).expect("read"));
+        assert_eq!(
+            get_ini_key(&reset_text, "Controls", "fForegroundMouseAccelTop").as_deref(),
+            Some("0.0250")
+        );
+        assert_eq!(
+            get_ini_key(&reset_text, "Controls", "fForegroundMouseAccelFactor").as_deref(),
+            Some("0.0050")
+        );
+        assert_eq!(
+            get_ini_key(&reset_text, "Controls", "fForegroundMouseBase").as_deref(),
+            Some("0.0000")
+        );
+
+        // Restore original CP1251 backup verbatim
+        let backup_id = saved.backups[0].id.clone();
+        let _ = restore_ini_backup_in_dir(&ini_dir, &data_dir, &backup_id).expect("restore ok");
+        assert_eq!(
+            fs::read(ini_dir.join("Fallout.ini")).expect("read"),
+            orig_bytes
+        );
+
+        // Unsafe Windows path-traversal / ADS backup IDs must be rejected
+        for bad in [".", "..", "C:evil", "a:ads", "..\\evil", "sub/dir", ""] {
+            assert!(
+                restore_ini_backup_in_dir(&ini_dir, &data_dir, bad).is_err(),
+                "Expected backup_id={bad:?} to be rejected"
+            );
+        }
     }
 }

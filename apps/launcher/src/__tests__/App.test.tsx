@@ -78,6 +78,7 @@ const pcrInstallation: GameInstallation = {
   exe_size_bytes: 16549392,
   exe_sha256: "40d5a7c967a1ec5df1dc19c25f8df3ca74480aa95e8755171567f1129a3001fa",
   is_laa_4gb: false,
+  is_custom: false,
   xnvse: {
     installed: false,
     loader_present: false,
