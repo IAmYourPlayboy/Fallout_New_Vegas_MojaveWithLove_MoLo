@@ -1,0 +1,8 @@
+[package]
+name = "molo-chat-server"
+version = "0.3.0"
+edition = "2021"
+description = "Apple-trimmed 4-file social chat & signaling server for #MojaveWithLove (MoLo Net v1)"
+
+[dependencies]
+molo-net-proto = { path = "../../shared/molo-net-proto" }

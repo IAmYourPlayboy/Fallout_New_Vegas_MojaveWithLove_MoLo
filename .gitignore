@@ -4,6 +4,8 @@ apps/launcher/dist/
 apps/launcher/node_modules/
 apps/launcher/src-tauri/target/
 apps/launcher/src-tauri/resources/runtime/
+shared/molo-net-proto/target/
+services/target/
 
 # Superpowers scratch workspace
 .superpowers/
