@@ -9,7 +9,7 @@ arc-swap = "1"
 bytes = "1"
 fastwebsockets = { version = "0.10", features = ["upgrade", "unstable-split"] }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 ipnet = "2"
 mimalloc = { version = "0.1", default-features = false }

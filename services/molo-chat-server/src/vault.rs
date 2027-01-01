@@ -34,6 +34,7 @@ pub struct VaultRecord {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum VaultCmd {
     AppendMessage(VaultRecord),
     PutMeta { key: String, val: String },

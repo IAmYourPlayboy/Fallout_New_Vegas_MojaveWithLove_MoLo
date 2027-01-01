@@ -134,17 +134,15 @@ pub fn try_set_close_code(slot: &AtomicU16, notify: &Notify, code: u16) -> bool 
 
 pub struct SessionControl {
     pub session_id: u64,
-    pub peer_id: u64,
     pub close_code: AtomicU16,
     pub close_notify: Notify,
     pub drain_range: AtomicU64,
 }
 
 impl SessionControl {
-    pub fn new(session_id: u64, peer_id: u64) -> Self {
+    pub fn new(session_id: u64) -> Self {
         Self {
             session_id,
-            peer_id,
             close_code: AtomicU16::new(0),
             close_notify: Notify::new(),
             drain_range: AtomicU64::new(((500u64) << 32) | 10_000u64),
@@ -732,7 +730,7 @@ impl Hub {
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SESSION_OUTBOX_CAP);
-        let ctrl = Arc::new(SessionControl::new(session_id, peer_id));
+        let ctrl = Arc::new(SessionControl::new(session_id));
         let guard = SessionGuard {
             hub: Arc::clone(self),
             session_id,
@@ -1533,6 +1531,7 @@ impl Hub {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn apply_admin_cmd(&self, cmd: AdminCmd) -> AdminResp {
         match cmd {
             AdminCmd::Status => {
