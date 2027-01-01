@@ -81,6 +81,23 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(Zydis safetyhook)
 
+# SafetyHook v0.6.9 os.windows.cpp guards kernel32!VirtualProtect against PAGE_READWRITE NX self-fault
+# during trap_threads(), but misses ntdll.dll (where NtProtectVirtualMemory shares the 4 KiB WOW64
+# syscall-stub page with NtCreateFile/NtClose). Keep ntdll.dll executable during the 5-byte E9 write
+# before trap_threads() immediately restores from_protect (PAGE_EXECUTE_READ).
+set(_molo_sh_os_win "${safetyhook_SOURCE_DIR}/src/os.windows.cpp")
+file(READ "${_molo_sh_os_win}" _molo_sh_os_src)
+if(NOT _molo_sh_os_src MATCHES "GetModuleHandleW\\(L\"ntdll\\.dll\"\\)")
+    set(_molo_sh_orig "if (from_mbi.AllocationBase == find_me_mbi.AllocationBase || to_mbi.AllocationBase == find_me_mbi.AllocationBase)")
+    set(_molo_sh_repl "const void* ntdll_base = reinterpret_cast<const void*>(GetModuleHandleW(L\"ntdll.dll\"));\n    if (from_mbi.AllocationBase == find_me_mbi.AllocationBase || to_mbi.AllocationBase == find_me_mbi.AllocationBase || from_mbi.AllocationBase == ntdll_base || to_mbi.AllocationBase == ntdll_base)")
+    string(FIND "${_molo_sh_os_src}" "${_molo_sh_orig}" _molo_sh_pos)
+    if(_molo_sh_pos EQUAL -1)
+        message(FATAL_ERROR "Failed to locate trap_threads() protection check in SafetyHook os.windows.cpp")
+    endif()
+    string(REPLACE "${_molo_sh_orig}" "${_molo_sh_repl}" _molo_sh_os_patched "${_molo_sh_os_src}")
+    file(WRITE "${_molo_sh_os_win}" "${_molo_sh_os_patched}")
+endif()
+
 add_library(molo_core_lib STATIC
     src/memory/pattern_scanner.cpp
     src/memory/pe_inspector.cpp
@@ -89,6 +106,7 @@ add_library(molo_core_lib STATIC
     src/ipc/pipe_client.cpp
     src/vfs/vfs_manifest.cpp
     src/vfs/vfs_path.cpp
+    src/vfs/vfs_hooks.cpp
     src/core_config.cpp
     src/session_handshake.cpp
     src/module_host.cpp
@@ -165,6 +183,7 @@ endif()
 
 add_executable(molo_vfs_tests
     tests/test_vfs_path.cpp
+    tests/test_vfs_hooks.cpp
 )
 
 target_link_libraries(molo_vfs_tests PRIVATE
@@ -188,3 +207,6 @@ add_test(NAME test_ipc_router COMMAND molo_core_tests "[test_ipc_router]")
 add_test(NAME a5_detach_shutdown_stress COMMAND molo_core_tests "[a5_detach_shutdown_stress]")
 add_test(NAME molo_vfs_tests COMMAND molo_vfs_tests)
 add_test(NAME b8_path_edges COMMAND molo_vfs_tests "[b8_path_edges]")
+add_test(NAME b1_creating_dispositions COMMAND molo_vfs_tests "[b1_creating_dispositions]")
+add_test(NAME b2_maximum_allowed_no_cow COMMAND molo_vfs_tests "[b2_maximum_allowed_no_cow]")
+add_test(NAME b3_dispositions_and_posix_whiteout COMMAND molo_vfs_tests "[b3_dispositions_and_posix_whiteout]")
