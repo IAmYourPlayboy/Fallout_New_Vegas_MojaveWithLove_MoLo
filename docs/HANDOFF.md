@@ -4,11 +4,14 @@
 
 ## Current State
 - **Date:** 2027-01-01
-- **Branch:** `feat/v0.2-launcher-suite` (forked from `main` @ `2ab4fab`)
+- **Branch:** `feat/v0.2-launcher-suite` (forked from `main` @ `2ab4fab`; NOT yet merged to `main` — user approved merging `v0.2 → main` before cutting `feat/v0.3-social-netcode` once design review is done)
 - **Completed:**
   - `M0 — v0.1 Foundation Platform` (merged to `main` & live-verified on Steam FNV PCR `22490`)
   - `M0.2 — v0.2 Engineering Launcher Suite` (implemented, hardened, built with `VERIFIED_NO_CFG_DEV`, and live-verified with real `molo.config.json` plumbing on Steam FNV PCR `22490` — `601/601` files unchanged!)
-- **Next Active Milestone:** **`v0.3` Social Network Backend (Global Chat + «Сообщники»)** or **`M2` Atmospheric Renderer** — adversarial network audit at `docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md` and full structural netcode master plan at `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md`.
+  - **`v0.3` Netcode Consolidated Giga-Plan (`v16`, commit `82772c1`):** `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md` — FNV-grounded, Apple-trimmed 4 blocks, saturated & converged across 6 bug rounds + 8 improvement/bug rounds (`pro`) to **`HIGH=0, MEDIUM=0, CRITICAL=0, IMPORTANT=0, MINOR=0`**.
+  - **`v0.4` System Bridges & Modder SDK Design Spec (`v7`, Approach A, commit `8470e06`):** `docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md` — 3-layer bus (`ntdll`-VFS + `ipc-v2` + C POD ABI `molo_plugin_v1.h` + out-of-process 32-bit `dump-watcher` + virtual `/MT` `molo_xnvse_shim.dll` + 2 zero-plugins `molo_ini_vfs_guard` & `molo_save_atlas`), converged across 7 `pro` rounds to **`HIGH=0, MEDIUM=0, CRITICAL=0, IMPORTANT=0`**.
+- **Next Active Task (User Requested for Fresh Account):**
+  - Fresh-eyes independent review & refinement of **`docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md` (`v7`)** — double-check the design system, DX/ergonomics for both internal dogfooding and 3rd-party FNV modders, low-level Win32/x86/WOW64/VFS/ABI traps, and seam consistency with `v0.3` Giga-Plan `v16` + live `v0.2` code.
 
 ## What Shipped in `v0.2`
 - **Hardening Pass (all `v0.1` review minors resolved):** Extended `tools/verify-legal.ps1` (`.nif/.dds/.lip/.egm/.tri/.ogg/.mp3/.wav`, `FalloutNVLauncher.exe`, `core.quotepath=false`), pinned CMake `FetchContent` SHA-256 `URL_HASH`, `PeSummary::text_rva` bounds checks, restrictive Tauri CSP, `.reject_remote_clients(true)` Named Pipe, strict IPC v1 validation, `SHGetKnownFolderPath(FOLDERID_Documents)`, atomic file writes (`MoveFileExW`), and persisted `SocialProfileConfig`.
@@ -31,8 +34,13 @@
   - ZERO writes to the user's Steam/GOG/Epic FNV directory.
   - Universal support for `SteamPCR (22490)`, `SteamWW (22380)`, `GOG`, `Epic`, and 0-DLC installs (`FalloutNV.esm` + `FalloutNV_lang.esp`).
 
-## Verified Machine & Toolchain Facts (Windows 11)
-- **Dev FNV Copy:** `D:\SteamLibrary\steamapps\common\Fallout New Vegas enplczru\` (`SteamPCR 22490`, `1.4.0.525`, SHA-256 `40d5a7c967a1ec5df1dc19c25f8df3ca74480aa95e8755171567f1129a3001fa`, `steam_appid.txt` present, `FalloutNV.esm` + `FalloutNV_lang.esp`, 0 DLCs, `601/601` files verified untouched).
+## Verified Machine & Toolchain Facts (Windows 11 `10.0.26200.0`)
+- **Dev FNV Copy (read-only verified on disk):**
+  - `D:\SteamLibrary\steamapps\common\Fallout New Vegas enplczru\` (`SteamPCR 22490`, `1.4.0.525`, `characteristics = 0x0102` NO 4GB LAA / 2 GB VAS ceiling, active `.bind` SteamStub, GPU `Intel(R) UHD Graphics 730`, SHA-256 `40d5a7c967a1ec5df1dc19c25f8df3ca74480aa95e8755171567f1129a3001fa`, `FalloutNV.esm` + `FalloutNV_lang.esp`, 0 DLCs, `601/601` files verified untouched).
+  - `D:\Документы\My Games\FalloutNV\Fallout.ini` (`20 020 B`, Cyrillic `D:` path via `FOLDERID_Documents`) has **`ReadOnly` (`-ar---`)** attribute and uses `fDefaultFOV=75.0000` (no `fDefaultWorldFOV`).
+  - `D:\Документы\My Games\FalloutNV\Saves\*.fos` (`3.6–4.6 MB`): `FO3SAVEGAME` header + RGB24 preview; `CP1251` strings even though header field says `"ENGLISH"`.
+  - `%LOCALAPPDATA%\FalloutNV\plugins.txt` lists 20 entries (18 missing/phantom DLCs) while `Data\` only has 2 files.
+  - `C:\Windows\SysWOW64\ntdll.dll` (`10.0.26100.10068`): verified 16-byte WOW64 syscall stubs (`mov eax, imm32 (5 B); mov edx, imm32; call edx; ret imm16; nop`); `NtClose` has flags `0x0003000F` in upper `eax` word.
 - **C++20 `x86` CMake/CTest (CRITICAL — NOT Strawberry Perl `cmake` on PATH!):**
   - `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`
   - `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe`
@@ -46,5 +54,6 @@
   - `nlohmann/json v3.11.3` (`json.tar.xz`): `d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d`
   - `Catch2 v3.7.1` (`v3.7.1.tar.gz`): `c991b247a1a0d7bb9c39aa35faf0fe9e19764213f28ffba3109388e62ee0269c`
 
-## Next Exact Task (After `feat/v0.2-launcher-suite` Integration)
-- Run an adversarial bulldozer audit over `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md` (alongside `docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md`), patch any uncovered protocol/concurrency/security holes directly in the plan, then cut branch `feat/v0.3-social-netcode` and execute Phases 0–7 via TDD + 10k load-test gate.
+## Next Exact Task (Fresh-Account Rotation)
+1. **Fresh-Eyes Deep Audit of System Bridges & Modder SDK Spec (`v7`):** Read `GEMINI.md`, `docs/HANDOFF.md`, `docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md`, `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md`, plus `core/` (`module.hpp`, `bridges.hpp`, `module_host.cpp`, `core_runtime.cpp`, `bootstrap/main.cpp`, `dllmain.cpp`) and `apps/launcher/src-tauri/src/ipc/pipe_server.rs` / `launcher/bootstrap.rs`. Audit the SDK design system (developer ergonomics for both internal `MoLo` features & 3rd-party modders, C-ABI completeness, `ntdll`-VFS edge cases, `ipc-v2` contract, `xNVSE` coexistence, and seam alignment with `v0.3` `UiGate`/`ActivitySource`), patch any genuine findings directly into the spec, and report back before starting code.
+2. **After Spec Sign-Off:** Merge `feat/v0.2-launcher-suite` → `main` (and push), cut `feat/v0.3-social-netcode` from `main`, and execute `v0.3` Phases 0–6 via strict TDD.
