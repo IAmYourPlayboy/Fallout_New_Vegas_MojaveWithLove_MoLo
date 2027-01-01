@@ -322,6 +322,6 @@
 
 ---
 
-## 7. Следующий архитектурный слой (отдельная спека): Системные мосты `MoLo ↔ FNV`
+## 7. Следующий архитектурный слой (`v0.4` спека готова): Системные мосты `MoLo ↔ FNV`
 
-Над `ipc-v1` (Named Pipe), SEH-изолированным `ModuleHost`, `PatternScanner` и новым швом `ActivitySource`/`NetEvent` проектируется отдельная дизайн-спека **MoLo System Bridges & Modder SDK** (для собственных фич `MoLo` + обкатки SDK для сторонних моддеров).
+Над `ipc-v1` (Named Pipe), SEH-изолированным `ModuleHost`, `PatternScanner` и новым швом `ActivitySource`/`NetEvent` спроектирована и доведена до `0 HIGH / 0 CRITICAL / 0 IMPORTANT` (7 раундов `pro`) отдельная дизайн-спека **Approach A (`MoLo System Bridges & Modder SDK`)**: `docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md` (`v7` — собственный `ntdll`-VFS без GPLv3, `ipc-v2`, C POD ABI `molo_plugin_v1.h`, out-of-process 32-bit `dump-watcher`, виртуальный `/MT` `molo_xnvse_shim.dll`, и 2 нулевых плагина `molo_ini_vfs_guard` + `molo_save_atlas`).
