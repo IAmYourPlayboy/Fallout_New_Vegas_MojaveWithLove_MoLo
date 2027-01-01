@@ -23,7 +23,7 @@ use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 
-use crate::config::SocialProfileConfig;
+use crate::config::{u64_serde, SocialProfileConfig};
 use crate::net::os_watch::OsNetworkWatcher;
 use crate::net::state::{
     delete_stored_session, load_net_cache, load_stored_session, save_net_cache,
@@ -65,13 +65,65 @@ pub enum NetStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncomingSignal {
+    #[serde(with = "u64_serde::u64_str")]
     pub signal_id: u64,
+    #[serde(with = "u64_serde::u64_str")]
     pub from_peer_id: u64,
+    #[serde(default)]
+    pub from_tag: String,
     pub from_callsign: String,
     pub from_edition: u8,
     pub kind: u8,
     pub payload_utf8: String,
     pub ts_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPeerEntry {
+    #[serde(with = "u64_serde::u64_str")]
+    pub peer_id: u64,
+    pub peer_tag: String,
+    pub callsign: String,
+    pub edition: u8,
+    pub in_game: bool,
+    pub allow_invites: bool,
+    pub location: String,
+}
+
+impl From<PeerEntryDto> for UiPeerEntry {
+    fn from(dto: PeerEntryDto) -> Self {
+        let peer_tag = format!("{:04X}", molo_net_proto::peer_discriminator(dto.peer_id));
+        Self {
+            peer_id: dto.peer_id,
+            peer_tag,
+            callsign: dto.callsign,
+            edition: dto.edition,
+            in_game: dto.in_game,
+            allow_invites: dto.allow_invites,
+            location: dto.location,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPresenceResponse {
+    pub server_ts_ms: u64,
+    pub online_total: u32,
+    pub in_game_total: u32,
+    pub page: u32,
+    pub items: Vec<UiPeerEntry>,
+}
+
+impl From<PresenceResponse> for UiPresenceResponse {
+    fn from(resp: PresenceResponse) -> Self {
+        Self {
+            server_ts_ms: resp.server_ts_ms,
+            online_total: resp.online_total,
+            in_game_total: resp.in_game_total,
+            page: resp.page,
+            items: resp.items.into_iter().map(UiPeerEntry::from).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,7 +132,10 @@ pub struct NetSnapshot {
     pub status: NetStatus,
     pub server_url: Option<String>,
     pub net_enabled: bool,
+    #[serde(default, with = "u64_serde::opt_u64_str")]
     pub peer_id: Option<u64>,
+    #[serde(default)]
+    pub peer_tag: Option<String>,
     pub active_channel_id: u16,
     pub online_total: u32,
     pub in_game_total: u32,
@@ -94,7 +149,7 @@ pub struct NetSnapshot {
     pub messages: [Vec<CachedMessage>; NUM_BUILTIN_CHANNELS],
     pub outbox: Vec<OutboxEntry>,
     pub pending_invites: Vec<IncomingSignal>,
-    pub presence: Vec<PeerEntryDto>,
+    pub presence: Vec<UiPeerEntry>,
     pub presence_total: u32,
     pub presence_in_game_total: u32,
     pub current_location: Option<String>,
@@ -109,6 +164,7 @@ impl Default for NetSnapshot {
             server_url: None,
             net_enabled: true,
             peer_id: None,
+            peer_tag: None,
             active_channel_id: 0,
             online_total: 0,
             in_game_total: 0,
@@ -614,6 +670,10 @@ impl NetActor {
             server_url: self.endpoint.as_ref().map(|e| e.canonical_url.clone()),
             net_enabled: self.profile.net_enabled,
             peer_id: self.session.as_ref().map(|s| s.peer_id),
+            peer_tag: self
+                .session
+                .as_ref()
+                .map(|s| format!("{:04X}", molo_net_proto::peer_discriminator(s.peer_id))),
             active_channel_id: self.active_channel_id,
             online_total: self.online_total,
             in_game_total: self.in_game_total,
@@ -627,7 +687,12 @@ impl NetActor {
             messages: self.sync.cache.channels.clone(),
             outbox: self.sync.cache.outbox.clone(),
             pending_invites: self.pending_invites.clone(),
-            presence: self.presence.clone(),
+            presence: self
+                .presence
+                .iter()
+                .cloned()
+                .map(UiPeerEntry::from)
+                .collect(),
             presence_total: self.presence_total,
             presence_in_game_total: self.presence_in_game_total,
             current_location,
@@ -1460,6 +1525,10 @@ impl NetActor {
                                                             seq,
                                                             ts_ms,
                                                             author_id,
+                                                            author_tag: format!(
+                                                                "{:04X}",
+                                                                molo_net_proto::peer_discriminator(author_id)
+                                                            ),
                                                             edition,
                                                             callsign,
                                                             body,
@@ -2159,6 +2228,7 @@ impl NetActor {
         self.pending_invites.push(IncomingSignal {
             signal_id,
             from_peer_id,
+            from_tag: format!("{:04X}", molo_net_proto::peer_discriminator(from_peer_id)),
             from_callsign,
             from_edition,
             kind,
@@ -2805,6 +2875,7 @@ mod tests {
                 seq: 1,
                 ts_ms: 1000,
                 author_id: 666,
+                author_tag: format!("{:04X}", molo_net_proto::peer_discriminator(666)),
                 edition: 1,
                 callsign: "Troll".into(),
                 body: "spam".into(),
@@ -2826,6 +2897,7 @@ mod tests {
                 seq: 2,
                 ts_ms: 2000,
                 author_id: 777,
+                author_tag: format!("{:04X}", molo_net_proto::peer_discriminator(777)),
                 edition: 1,
                 callsign: "Friend".into(),
                 body: "hello".into(),

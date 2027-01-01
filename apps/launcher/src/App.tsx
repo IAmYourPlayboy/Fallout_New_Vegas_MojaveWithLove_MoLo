@@ -7,7 +7,7 @@ import { useIniSettings } from "./hooks/useIniSettings";
 import { useMoLoBridge } from "./hooks/useMoLoBridge";
 import { usePlugins } from "./hooks/usePlugins";
 import { useProfiles } from "./hooks/useProfiles";
-import { useSocialPreview } from "./hooks/useSocialPreview";
+import { useSocial } from "./hooks/useSocial";
 import type { NavTabId } from "./i18n/ru";
 import { CompanionsView } from "./views/CompanionsView";
 import { DiagnosticsView } from "./views/DiagnosticsView";
@@ -24,7 +24,7 @@ export function App() {
   const profilesHook = useProfiles();
   const iniHook = useIniSettings();
   const pluginsHook = usePlugins(bridgeHook.selectedInstallation?.id ?? null);
-  const socialHook = useSocialPreview(
+  const socialHook = useSocial(
     bridgeHook.bridge,
     bridgeHook.selectedInstallation,
   );
@@ -40,6 +40,8 @@ export function App() {
     <div className="app-frame">
       <TitleBar
         bridge={bridgeHook.bridge}
+        net={socialHook.net}
+        unreadTotal={socialHook.unreadTotal}
         chatOpen={chatOpen}
         onToggleChat={() => setChatOpen((prev) => !prev)}
       />
@@ -121,13 +123,18 @@ export function App() {
           {activeTab === "companions" ? (
             <CompanionsView
               profile={socialHook.profile}
+              net={socialHook.net}
               loading={socialHook.loading}
               saving={socialHook.saving}
+              loadingPresence={socialHook.loadingPresence}
               error={socialHook.error}
               notice={socialHook.notice}
               liveStatusLabel={socialHook.liveStatusLabel}
               inGame={socialHook.inGame}
               onSaveProfile={socialHook.saveProfile}
+              onRefreshPresence={socialHook.refreshPresence}
+              onSendSignal={socialHook.sendSignal}
+              onToggleIgnore={socialHook.toggleIgnorePeer}
             />
           ) : null}
 
@@ -148,10 +155,17 @@ export function App() {
           <GlobalChatDock
             callsign={socialHook.profile.callsign}
             liveStatusLabel={socialHook.liveStatusLabel}
-            messages={socialHook.messages}
+            net={socialHook.net}
             chatError={socialHook.chatError}
+            loadingOlder={socialHook.loadingOlder}
+            onSwitchChannel={socialHook.switchChannel}
             onSend={socialHook.sendMessage}
-            onClear={socialHook.clearMessages}
+            onRetryOutbox={socialHook.retryOutbox}
+            onLoadOlder={socialHook.loadOlder}
+            onSendSignal={socialHook.sendSignal}
+            onDismissInvite={socialHook.dismissInvite}
+            onManualReconnect={socialHook.manualReconnect}
+            onClearLocal={socialHook.clearLocalChannel}
           />
         ) : null}
       </div>

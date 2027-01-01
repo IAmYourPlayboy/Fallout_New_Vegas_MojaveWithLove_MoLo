@@ -10,7 +10,7 @@ use molo_net_proto::NUM_BUILTIN_CHANNELS;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::atomic_write_bytes;
+use crate::config::{atomic_write_bytes, u64_serde};
 
 pub const MAX_CACHED_MESSAGES_PER_CHANNEL: usize = 100;
 pub const MAX_OUTBOX_LEN: usize = 20;
@@ -46,6 +46,7 @@ pub enum OutboxStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxEntry {
+    #[serde(with = "u64_serde::u64_str")]
     pub client_msg_id: u64,
     pub channel_id: u16,
     pub body: String,
@@ -62,7 +63,10 @@ pub struct CachedMessage {
     pub channel_id: u16,
     pub seq: u64,
     pub ts_ms: u64,
+    #[serde(with = "u64_serde::u64_str")]
     pub author_id: u64,
+    #[serde(default)]
+    pub author_tag: String,
     pub edition: u8,
     pub callsign: String,
     pub body: String,
@@ -72,11 +76,13 @@ pub struct CachedMessage {
 
 impl CachedMessage {
     pub fn from_history_dto(channel_id: u16, dto: HistoryMessageDto, gap_before: bool) -> Self {
+        let author_tag = format!("{:04X}", molo_net_proto::peer_discriminator(dto.author_id));
         Self {
             channel_id,
             seq: dto.seq,
             ts_ms: dto.ts_ms,
             author_id: dto.author_id,
+            author_tag,
             edition: dto.edition,
             callsign: dto.callsign,
             body: dto.body,
@@ -141,6 +147,14 @@ pub fn load_net_cache(data_dir: &Path, server_url: &str) -> NetCache {
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(mut cache) = serde_json::from_str::<NetCache>(&raw) {
             cache.server_url = server_url.to_string();
+            for msgs in &mut cache.channels {
+                for m in msgs {
+                    if m.author_tag.is_empty() {
+                        m.author_tag =
+                            format!("{:04X}", molo_net_proto::peer_discriminator(m.author_id));
+                    }
+                }
+            }
             return cache;
         }
     }
@@ -756,6 +770,7 @@ mod tests {
             seq,
             ts_ms: 1_700_000_000_000 + seq * 1000,
             author_id: author,
+            author_tag: format!("{:04X}", molo_net_proto::peer_discriminator(author)),
             edition: 1,
             callsign: "Courier".into(),
             body: body.into(),

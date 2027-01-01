@@ -10,6 +10,75 @@ use crate::error::MoLoError;
 pub const DEFAULT_CALLSIGN: &str = "Курьер";
 pub const MAX_IGNORE_LIST_LEN: usize = 256;
 
+/// Lossless `u64` <-> JSON decimal string serde helpers for WebView2 JS IPC (`> 2^53 - 1`),
+/// backwards-compatible with legacy JSON numbers when deserializing persisted files.
+pub mod u64_serde {
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum U64OrStr {
+        Num(u64),
+        Str(String),
+    }
+
+    fn parse_u64_or_str<E: de::Error>(v: U64OrStr) -> Result<u64, E> {
+        match v {
+            U64OrStr::Num(n) => Ok(n),
+            U64OrStr::Str(s) => s
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| E::custom(format!("invalid u64 string: {s}"))),
+        }
+    }
+
+    pub mod u64_str {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(val: &u64, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&val.to_string())
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+            parse_u64_or_str(U64OrStr::deserialize(d)?)
+        }
+    }
+
+    pub mod opt_u64_str {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(val: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+            match val {
+                Some(v) => s.serialize_some(&v.to_string()),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+            let opt = Option::<U64OrStr>::deserialize(d)?;
+            opt.map(parse_u64_or_str).transpose()
+        }
+    }
+
+    pub mod vec_u64_str {
+        use super::*;
+        use serde::ser::SerializeSeq;
+
+        pub fn serialize<S: Serializer>(vals: &[u64], s: S) -> Result<S::Ok, S::Error> {
+            let mut seq = s.serialize_seq(Some(vals.len()))?;
+            for v in vals {
+                seq.serialize_element(&v.to_string())?;
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+            let raw = Vec::<U64OrStr>::deserialize(d)?;
+            raw.into_iter().map(parse_u64_or_str).collect()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocialProfileConfig {
     #[serde(default = "default_callsign")]
@@ -26,7 +95,7 @@ pub struct SocialProfileConfig {
     pub server_url: Option<String>,
     #[serde(default)]
     pub fos_encoding: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "u64_serde::vec_u64_str")]
     pub ignore_list: Vec<u64>,
 }
 
@@ -325,5 +394,19 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+
+        // Lossless 64-bit peer_id serialization (> 2^53 - 1) and backwards-compat numeric JSON parsing
+        let large_id: u64 = 18_446_744_073_709_551_615;
+        let prof = SocialProfileConfig {
+            ignore_list: vec![42, large_id],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&prof).expect("serialize");
+        assert!(encoded.contains("\"18446744073709551615\""));
+        let decoded: SocialProfileConfig = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.ignore_list, vec![42, large_id]);
+        let legacy_nums: SocialProfileConfig =
+            serde_json::from_str(r#"{"ignore_list":[42, 99]}"#).expect("legacy numeric list");
+        assert_eq!(legacy_nums.ignore_list, vec![42, 99]);
     }
 }

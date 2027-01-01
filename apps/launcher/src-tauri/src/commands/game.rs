@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use molo_net_proto::EditionWire;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::config::{load_config, normalize_windows_path_key, save_config};
@@ -13,14 +14,16 @@ use crate::discovery::plugins::default_plugins_txt_path;
 use crate::discovery::{
     discover_all, inspect_installation, list_plugins_for_dir, GameInstallation, PluginEntry,
 };
-use crate::ipc::pipe_server::spawn_named_pipe_server;
-use crate::ipc::pipe_server::PipeServerEvent;
+use crate::fos::FosActivitySource;
+use crate::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent};
 use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
 use crate::launcher::bootstrap::{
     now_unix_ms, remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper,
     select_launch_mode, wait_for_process_exit, write_session_handshake, BridgeConnectionState,
     BridgeSnapshot, LaunchGuard, LaunchResult, PingResult, SessionHandshakeFile,
 };
+use crate::net::actor::NetHandle;
+use crate::net::ui_gate::UiGateHandle;
 use crate::profiles;
 use crate::state::AppState;
 
@@ -28,6 +31,7 @@ const MAX_STORED_LOGS: usize = 500;
 
 #[derive(Debug, Clone, Serialize)]
 struct BridgeStatusEvent {
+    state_rev: u64,
     state: BridgeConnectionState,
     pid: Option<u32>,
     message: Option<String>,
@@ -35,6 +39,7 @@ struct BridgeStatusEvent {
 
 #[derive(Debug, Clone, Serialize)]
 struct HeartbeatEvent {
+    state_rev: u64,
     uptime_ms: u64,
     active_modules: Vec<String>,
     count: u64,
@@ -42,9 +47,21 @@ struct HeartbeatEvent {
 
 #[derive(Debug, Clone, Serialize)]
 struct PongEvent {
+    state_rev: u64,
     nonce: String,
     rtt_ms: u64,
     core_uptime_ms: u64,
+}
+
+fn emit_via_gate<T: Serialize>(
+    ui_gate: Option<&UiGateHandle>,
+    event_name: &'static str,
+    state_rev: u64,
+    payload: &T,
+) {
+    if let Some(gate) = ui_gate {
+        gate.emit_bridge(event_name, state_rev, payload);
+    }
 }
 
 #[tauri::command]
@@ -125,25 +142,35 @@ pub async fn get_bridge_state(state: State<'_, AppState>) -> Result<BridgeSnapsh
     Ok(snap.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fail_launch(
-    app: &AppHandle,
+    ui_gate: Option<&UiGateHandle>,
     guard: &Arc<Mutex<LaunchGuard>>,
     snapshot: &Arc<Mutex<BridgeSnapshot>>,
-    in_game: &Arc<AtomicBool>,
+    fos_source: &Arc<FosActivitySource>,
+    net: Option<&NetHandle>,
     pid: Option<u32>,
     message: String,
 ) {
-    in_game.store(false, Ordering::Release);
-    {
+    fos_source.set_in_game(false, 0);
+    if let Some(n) = net {
+        n.notify_activity_changed().await;
+    }
+    let rev = {
         let mut snap = snapshot.lock().await;
+        snap.state_rev = snap.state_rev.saturating_add(1);
         snap.state = BridgeConnectionState::Error;
         snap.pid = pid;
         snap.message = Some(message.clone());
-    }
+        snap.state_rev
+    };
     guard.lock().await.mark_failed();
-    let _ = app.emit(
+    emit_via_gate(
+        ui_gate,
         "bridge:status",
-        BridgeStatusEvent {
+        rev,
+        &BridgeStatusEvent {
+            state_rev: rev,
             state: BridgeConnectionState::Error,
             pid,
             message: Some(message),
@@ -196,17 +223,22 @@ pub async fn launch_game(
         let mut guard = state.guard.lock().await;
         guard.try_begin_launch().map_err(|e| e.to_string())?;
     }
-    state.in_game.store(true, Ordering::Release);
+
+    let edition_wire = EditionWire::from_edition_str(inst.edition.as_str()) as u8;
+    state.fos_source.set_in_game(true, edition_wire);
+    let ui_gate_opt = state.ui_gate.get().cloned();
+    let net_opt = state.net.get().cloned();
 
     let resource_dir = app.path().resource_dir().ok();
     let (bootstrapper, core_dll) = match resolve_runtime_binaries(resource_dir.as_deref()) {
         Ok(pair) => pair,
         Err(err) => {
             fail_launch(
-                &app,
+                ui_gate_opt.as_ref(),
                 &state.guard,
                 &state.snapshot,
-                &state.in_game,
+                &state.fos_source,
+                net_opt.as_ref(),
                 None,
                 err.to_string(),
             )
@@ -219,8 +251,9 @@ pub async fn launch_game(
     let pipe_name = format!(r"\\.\pipe\MoLo_IPC_{session_id}");
     let mode = select_launch_mode(&inst);
 
-    {
+    let launch_rev = {
         let mut snap = state.snapshot.lock().await;
+        snap.state_rev = snap.state_rev.saturating_add(1);
         snap.state = BridgeConnectionState::Launching;
         snap.pid = None;
         snap.message = Some("Подготовка сессии и запуск FalloutNV.exe...".to_string());
@@ -228,10 +261,14 @@ pub async fn launch_game(
         snap.heartbeat_count = 0;
         snap.last_uptime_ms = None;
         snap.logs.clear();
-    }
-    let _ = app.emit(
+        snap.state_rev
+    };
+    emit_via_gate(
+        ui_gate_opt.as_ref(),
         "bridge:status",
-        BridgeStatusEvent {
+        launch_rev,
+        &BridgeStatusEvent {
+            state_rev: launch_rev,
             state: BridgeConnectionState::Launching,
             pid: None,
             message: Some("Запуск процесса игры и внедрение MoLo.Core.dll...".to_string()),
@@ -242,10 +279,11 @@ pub async fn launch_game(
         Ok(st) => st,
         Err(err) => {
             fail_launch(
-                &app,
+                ui_gate_opt.as_ref(),
                 &state.guard,
                 &state.snapshot,
-                &state.in_game,
+                &state.fos_source,
+                net_opt.as_ref(),
                 None,
                 err.to_string(),
             )
@@ -270,10 +308,11 @@ pub async fn launch_game(
             Ok(p) => Some(p),
             Err(err) => {
                 fail_launch(
-                    &app,
+                    ui_gate_opt.as_ref(),
                     &state.guard,
                     &state.snapshot,
-                    &state.in_game,
+                    &state.fos_source,
+                    net_opt.as_ref(),
                     None,
                     err.to_string(),
                 )
@@ -296,10 +335,11 @@ pub async fn launch_game(
     };
     if let Err(err) = write_session_handshake(&state.data_dir, &handshake) {
         fail_launch(
-            &app,
+            ui_gate_opt.as_ref(),
             &state.guard,
             &state.snapshot,
-            &state.in_game,
+            &state.fos_source,
+            net_opt.as_ref(),
             None,
             err.to_string(),
         )
@@ -313,10 +353,11 @@ pub async fn launch_game(
         Err(err) => {
             remove_session_handshake_for(&state.data_dir, &session_id);
             fail_launch(
-                &app,
+                ui_gate_opt.as_ref(),
                 &state.guard,
                 &state.snapshot,
-                &state.in_game,
+                &state.fos_source,
+                net_opt.as_ref(),
                 None,
                 err.to_string(),
             )
@@ -342,10 +383,11 @@ pub async fn launch_game(
             pipe_handle.shutdown();
             remove_session_handshake_for(&state.data_dir, &session_id);
             fail_launch(
-                &app,
+                ui_gate_opt.as_ref(),
                 &state.guard,
                 &state.snapshot,
-                &state.in_game,
+                &state.fos_source,
+                net_opt.as_ref(),
                 None,
                 err.to_string(),
             )
@@ -363,11 +405,11 @@ pub async fn launch_game(
         *active = Some(Arc::clone(&pipe_handle));
     }
 
-    let app_clone = app.clone();
     let guard_arc = Arc::clone(&state.guard);
     let snap_arc = Arc::clone(&state.snapshot);
     let pipe_arc = Arc::clone(&state.active_pipe);
     let in_game_arc = Arc::clone(&state.in_game);
+    let fos_arc = Arc::clone(&state.fos_source);
     let pipe_handle_bg = Arc::clone(&pipe_handle);
     let session_id_bg = session_id.clone();
     let data_dir = state.data_dir.clone();
@@ -418,18 +460,28 @@ pub async fn launch_game(
                         got_hello = true;
                         remove_session_handshake_for(&data_dir, &session_id_bg);
                         guard_arc.lock().await.mark_connected();
-                        in_game_arc.store(true, Ordering::Release);
-                        {
+                        let hello_ed = EditionWire::from_edition_str(&hello.edition) as u8;
+                        fos_arc.set_in_game(true, hello_ed);
+                        let _ = fos_arc.refresh_if_due(true).await;
+                        if let Some(ref n) = net_opt {
+                            n.notify_activity_changed().await;
+                        }
+                        let rev = {
                             let mut snap = snap_arc.lock().await;
+                            snap.state_rev = snap.state_rev.saturating_add(1);
                             snap.state = BridgeConnectionState::Connected;
                             snap.pid = Some(hello.pid);
                             snap.hello = Some(hello.clone());
                             snap.message = Some("Мост MoLo.Core активен".to_string());
-                        }
-                        let _ = app_clone.emit("bridge:hello", &hello);
-                        let _ = app_clone.emit(
+                            snap.state_rev
+                        };
+                        emit_via_gate(ui_gate_opt.as_ref(), "bridge:hello", rev, &hello);
+                        emit_via_gate(
+                            ui_gate_opt.as_ref(),
                             "bridge:status",
-                            BridgeStatusEvent {
+                            rev,
+                            &BridgeStatusEvent {
+                                state_rev: rev,
                                 state: BridgeConnectionState::Connected,
                                 pid: Some(hello.pid),
                                 message: Some("Мост MoLo.Core активен".to_string()),
@@ -437,15 +489,19 @@ pub async fn launch_game(
                         );
                     }
                     IpcMessage::Heartbeat(hb) => {
-                        let count = {
+                        let (count, rev) = {
                             let mut snap = snap_arc.lock().await;
+                            snap.state_rev = snap.state_rev.saturating_add(1);
                             snap.heartbeat_count = snap.heartbeat_count.saturating_add(1);
                             snap.last_uptime_ms = Some(hb.uptime_ms);
-                            snap.heartbeat_count
+                            (snap.heartbeat_count, snap.state_rev)
                         };
-                        let _ = app_clone.emit(
+                        emit_via_gate(
+                            ui_gate_opt.as_ref(),
                             "bridge:heartbeat",
-                            HeartbeatEvent {
+                            rev,
+                            &HeartbeatEvent {
+                                state_rev: rev,
                                 uptime_ms: hb.uptime_ms,
                                 active_modules: hb.active_modules,
                                 count,
@@ -453,14 +509,16 @@ pub async fn launch_game(
                         );
                     }
                     IpcMessage::LogEvent(log_ev) => {
-                        {
+                        let rev = {
                             let mut snap = snap_arc.lock().await;
+                            snap.state_rev = snap.state_rev.saturating_add(1);
                             if snap.logs.len() >= MAX_STORED_LOGS {
                                 snap.logs.pop_front();
                             }
                             snap.logs.push_back(log_ev.clone());
-                        }
-                        let _ = app_clone.emit("bridge:log", &log_ev);
+                            snap.state_rev
+                        };
+                        emit_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
                     }
                     IpcMessage::Pong(_) | IpcMessage::Ping(_) => {}
                     IpcMessage::CoreShutdown(bye) => {
@@ -482,6 +540,10 @@ pub async fn launch_game(
         };
 
         in_game_arc.store(false, Ordering::Release);
+        fos_arc.set_in_game(false, 0);
+        if let Some(ref n) = net_opt {
+            n.notify_activity_changed().await;
+        }
         remove_session_handshake_for(&data_dir, &session_id_bg);
         {
             let mut active = pipe_arc.lock().await;
@@ -497,12 +559,14 @@ pub async fn launch_game(
             }
         }
 
-        {
+        let rev = {
             let mut snap = snap_arc.lock().await;
+            snap.state_rev = snap.state_rev.saturating_add(1);
             snap.state = final_state;
             snap.pid = None;
             snap.message = Some(reason.clone());
-        }
+            snap.state_rev
+        };
         {
             let mut guard = guard_arc.lock().await;
             if final_state == BridgeConnectionState::Disconnected {
@@ -511,9 +575,12 @@ pub async fn launch_game(
                 guard.mark_failed();
             }
         }
-        let _ = app_clone.emit(
+        emit_via_gate(
+            ui_gate_opt.as_ref(),
             "bridge:status",
-            BridgeStatusEvent {
+            rev,
+            &BridgeStatusEvent {
+                state_rev: rev,
                 state: final_state,
                 pid: None,
                 message: Some(reason),
@@ -529,7 +596,7 @@ pub async fn launch_game(
 }
 
 #[tauri::command]
-pub async fn ping_engine(app: AppHandle, state: State<'_, AppState>) -> Result<PingResult, String> {
+pub async fn ping_engine(state: State<'_, AppState>) -> Result<PingResult, String> {
     {
         let guard = state.guard.lock().await;
         if guard.state != BridgeConnectionState::Connected {
@@ -548,14 +615,22 @@ pub async fn ping_engine(app: AppHandle, state: State<'_, AppState>) -> Result<P
         .await
         .map_err(|e| e.to_string())?;
 
+    let rev = {
+        let mut snap = state.snapshot.lock().await;
+        snap.state_rev = snap.state_rev.saturating_add(1);
+        snap.state_rev
+    };
     let res = PingResult {
         nonce: pong.nonce.clone(),
         rtt_ms,
         core_uptime_ms: pong.core_uptime_ms,
     };
-    let _ = app.emit(
+    emit_via_gate(
+        state.ui_gate.get(),
         "bridge:pong",
-        PongEvent {
+        rev,
+        &PongEvent {
+            state_rev: rev,
             nonce: res.nonce.clone(),
             rtt_ms: res.rtt_ms,
             core_uptime_ms: res.core_uptime_ms,

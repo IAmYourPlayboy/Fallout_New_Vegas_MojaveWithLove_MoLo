@@ -21,6 +21,7 @@ import type {
   PluginEntry,
   PongEvent,
   ProfilesState,
+  UiResyncPayload,
   UpdateProfileRequest,
 } from "./types";
 
@@ -208,6 +209,7 @@ export async function subscribeBridgeEvents(
     listen<HeartbeatEvent>("bridge:heartbeat", (e) => listeners.onHeartbeat(e.payload)),
     listen<LogEventPayload>("bridge:log", (e) => listeners.onLog(e.payload)),
     listen<PongEvent>("bridge:pong", (e) => listeners.onPong(e.payload)),
+    listen<UiResyncPayload>("ui:resync", (e) => listeners.onResync?.(e.payload)),
   ]);
   return () => {
     for (const u of unlisteners) {

@@ -1,4 +1,4 @@
-import type { BridgeConnectionState, Edition } from "../api";
+import type { BridgeConnectionState, Edition, NetStatus } from "../api";
 
 export type NavTabId =
   | "home"
@@ -8,11 +8,17 @@ export type NavTabId =
   | "companions"
   | "diagnostics";
 
+export const BUILTIN_CHANNELS = [
+  { id: 0, label: "#мохаве-общий" },
+  { id: 1, label: "#моды-и-сборки" },
+  { id: 2, label: "#поиск-компании" },
+] as const;
+
 export const RU = {
   brandTitle: "#MojaveWithLove",
   brandShort: "MoLo",
   brandSub: "Платформа запуска и расширения Fallout: New Vegas",
-  versionBadge: "v0.2",
+  versionBadge: "v0.3",
   legalTag: "Non-Destructive · Zero Bethesda Assets",
 
   window: {
@@ -22,6 +28,8 @@ export const RU = {
     toggleChat: "Глобальный чат",
     chatOpenTitle: "Скрыть панель глобального чата",
     chatClosedTitle: "Открыть панель глобального чата",
+    onlineBadge: (online: number, inGame: number): string =>
+      `● ${online} в сети · ${inGame} в Мохаве`,
   },
 
   nav: {
@@ -82,8 +90,8 @@ export const RU = {
       error: "Error (только ошибки)",
     },
     modulesHeading: "Модули ядра MoLo.Core.dll",
-    extraArgsLabel: "Дополнительные аргументы запуска (резерв для v0.3)",
-    extraArgsPlaceholder: "Будет подключено в v0.3",
+    extraArgsLabel: "Дополнительные аргументы запуска",
+    extraArgsPlaceholder: "Например: -skipintro",
     launchStats: (count: number, lastUnixMs: number | null): string => {
       if (lastUnixMs === null) {
         return `Запусков: ${count} · ещё не запускался`;
@@ -100,9 +108,15 @@ export const RU = {
       "Безопасное редактирование Fallout.ini и FalloutPrefs.ini в папке Документы. Папка игры не затрагивается.",
     dirLabel: "Каталог INI",
     dirMissingBanner:
-      "Файлы Fallout.ini / FalloutPrefs.ini ещё не созданы. Запустите игру один раз или сохраните настройки, чтобы создать их.",
+      "Файлы Fallout.ini / FalloutPrefs.ini ещё не созданы. Запустите игру один раз через лаунчер Steam/GOG, чтобы игра создала базовые INI.",
     filesStatus: (hasIni: boolean, hasPrefs: boolean): string =>
       `Fallout.ini: ${hasIni ? "найден" : "отсутствует"} · FalloutPrefs.ini: ${hasPrefs ? "найден" : "отсутствует"}`,
+    readonlyBadge: "Только чтение (Read-Only)",
+    readonlyConfirmTitle: "Подтвердите перезапись Read-Only INI",
+    readonlyConfirmBody:
+      "Один или оба файла (Fallout.ini / FalloutPrefs.ini) защищены атрибутом «Только чтение». MoLo сделает бэкап, временно снимет Read-Only, запишет настройки и вернёт атрибут обратно. Продолжить?",
+    readonlyConfirmProceed: "Да, сохранить и вернуть Read-Only",
+    readonlyConfirmCancel: "Отмена",
     displaySection: "Экран и обзор",
     resolutionLabel: "Разрешение экрана",
     widthLabel: "Ширина (px)",
@@ -158,41 +172,105 @@ export const RU = {
   companions: {
     heading: "Сообщники",
     subtitle:
-      "Профиль присутствия и глобальный чат сообщества MoLo. В v0.2 работает честный локальный режим без сетевых подключений.",
-    offlineBadge: "Офлайн · локальный режим v0.2",
+      "Живой профиль присутствия, локация из сохранений Мохаве и глобальный чат сообщества MoLo v0.3.",
+    offlineBadge: "Автономный режим (0 сокетов)",
     offlineNotice:
-      "Сетевой бэкенд сообщества и WebSocket-синхронизация планируются в v0.3. Сейчас вы можете настроить свой позывной, проверить отображение статуса игры и протестировать интерфейс глобального чата локально — без ботов и без фоновых запросов в сеть.",
-    profileHeading: "Мой профиль сообщника",
+      "Сетевой сервер не задан или включён автономный режим — MoLo не открывает сокеты и не делает DNS-запросов. Укажите адрес wss:// сервера ниже, чтобы подключиться к сообществу.",
+    profileHeading: "Мой профиль и сеть",
     callsignLabel: "Позывной (2–24 символа)",
     callsignPlaceholder: "Курьер",
+    serverUrlLabel: "Адрес сервера MoLo Net (wss://...)",
+    serverUrlPlaceholder: "wss://chat.mojavewithlove.org",
+    offlineModeLabel: "Автономный режим (не подключаться к сети)",
     shareActivityLabel: "Показывать статус текущей сессии Fallout: New Vegas",
-    saveProfileBtn: "Сохранить позывной",
+    shareLocationLabel: "Делиться текущей локацией из сохранения (.fos, opt-in)",
+    allowInvitesLabel: "Принимать приглашения и приветствия (Wave)",
+    fosEncodingLabel: "Кодировка сохранений (.fos)",
+    fosEncodingAuto: "Авто (язык Windows)",
+    saveProfileBtn: "Сохранить профиль",
     savedNotice: "Профиль сообщника сохранён.",
     currentStatusLabel: "Текущий статус",
+    currentLocationLabel: "Локация в Мохаве",
     statusInLauncher: "В лаунчере",
     statusHidden: "В лаунчере (активность скрыта)",
     statusInMojave: (editionLabel: string, pid: number | null): string =>
       pid !== null
         ? `В Мохаве · ${editionLabel} · PID ${pid}`
         : `В Мохаве · ${editionLabel}`,
-    rosterHeading: "Участники рядом",
+    rosterHeading: "Участники онлайн",
+    refreshRosterBtn: "Обновить",
+    onlyInGameLabel: "Только в Мохаве",
     youTag: "Вы",
+    waveBtn: "Махнуть",
+    inviteBtn: "Позвать",
+    ignoreBtn: "Скрыть",
+    unignoreBtn: "Вернуть",
+    ignoreListHeading: "Чёрный список (ignore_list)",
     rosterEmptyHint:
-      "Другие сообщники появятся здесь после подключения сетевого сервера в v0.3.",
+      "Подключитесь к серверу MoLo Net, чтобы видеть других курьеров онлайн.",
+    signalSentNotice: "Сигнал отправлен.",
   },
 
   chat: {
     heading: "Глобальный чат",
     channelLabel: "#мохаве-общий",
-    offlineBadge: "Офлайн-превью",
+    offlineBadge: "Автономно",
     empty:
-      "Локальная лента чата пуста. Напишите сообщение ниже, чтобы проверить отображение позывного и курсора seq — в сеть ничего не отправляется.",
-    inputPlaceholder: "Сообщение в #мохаве-общий (локально)...",
+      "Лента канала пуста. Напишите сообщение ниже — оно сохранится локально и отправится сразу при подключении.",
+    inputPlaceholder: (channelName: string): string =>
+      `Сообщение в ${channelName}...`,
     sendBtn: "Отправить",
     clearBtn: "Очистить",
-    tooLongError: "Сообщение не может превышать 280 символов.",
+    loadOlderBtn: "Загрузить ранние",
+    retryBtn: "Повторить",
+    reconnectBtn: "Переподключить",
+    readOnlyBanner: "Сервер в режиме только чтения (техническая пауза).",
+    clockErrorBanner:
+      "Ошибка TLS-сертификата: проверьте дату и время на ПК.",
+    replacedBanner:
+      "Сессия заменена новым подключением с другого окна/устройства.",
+    revokedBanner: "Токен сессии отозван администратором сервера.",
+    updateRequiredBanner:
+      "Требуется обновление MoLo для подключения к этому серверу.",
+    updateRecommendedBanner:
+      "Доступна более новая версия MoLo — рекомендуем обновиться.",
+    gapDivider: "Часть старых сообщений пропущена",
+    outboxHeading: "Очередь отправки",
+    outboxPending: "В очереди",
+    outboxSending: "Отправка...",
+    waveReplyBtn: "Махнуть в ответ",
+    dismissBtn: "Скрыть",
+    inviteIncomingTitle: (who: string): string => `Приглашение от ${who}`,
+    waveIncomingTitle: (who: string): string => `${who} машет вам!`,
+    tooLongError:
+      "Сообщение не может превышать 280 символов и 1024 байта UTF-8.",
     seqPrefix: "seq",
-    charsCounter: (current: number, max: number): string => `${current}/${max}`,
+    charsCounter: (chars: number, maxChars: number, bytes: number, maxBytes: number): string =>
+      `${chars}/${maxChars} · ${bytes}/${maxBytes} Б`,
+    statusLabel: (status: NetStatus): string => {
+      switch (status.kind) {
+        case "offline":
+          return "Автономно";
+        case "connecting":
+          return "Подключение...";
+        case "solving_pow":
+          return "Проверка PoW...";
+        case "connected":
+          return "В сети";
+        case "reconnecting":
+          return `Переподключение (#${status.attempt})`;
+        case "clock_error":
+          return "Проверьте время на ПК";
+        case "revoked":
+          return "Доступ отозван";
+        case "replaced":
+          return "Заменено сессией";
+        case "update_required":
+          return "Нужно обновление";
+        case "rate_limited":
+          return "Пауза (лимит)";
+      }
+    },
   },
 
   diagnostics: {
@@ -270,10 +348,10 @@ export const RU = {
     planned: [
       {
         id: "CoreHeartbeat",
-        version: "0.2.0",
+        version: "0.3.0",
         title: "CoreHeartbeat & IPC",
         desc: "Живой мост Named Pipe, SEH-изоляция, конфиг molo.config.json и сканер памяти.",
-        milestone: "M0.2",
+        milestone: "M0.3",
         implemented: true,
       },
       {
@@ -337,6 +415,21 @@ export const RU = {
       case "Epic":
         return "Epic";
       case "Unknown":
+        return "FNV";
+    }
+  },
+
+  editionWireShort: (code: number): string => {
+    switch (code) {
+      case 1:
+        return "PCR";
+      case 2:
+        return "WW";
+      case 3:
+        return "GOG";
+      case 4:
+        return "Epic";
+      default:
         return "FNV";
     }
   },

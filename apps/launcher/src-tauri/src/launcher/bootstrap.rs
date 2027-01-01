@@ -42,6 +42,8 @@ pub enum BridgeConnectionState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeSnapshot {
+    #[serde(default)]
+    pub state_rev: u64,
     pub state: BridgeConnectionState,
     pub pid: Option<u32>,
     pub message: Option<String>,
@@ -54,6 +56,7 @@ pub struct BridgeSnapshot {
 impl Default for BridgeSnapshot {
     fn default() -> Self {
         Self {
+            state_rev: 0,
             state: BridgeConnectionState::Offline,
             pid: None,
             message: None,

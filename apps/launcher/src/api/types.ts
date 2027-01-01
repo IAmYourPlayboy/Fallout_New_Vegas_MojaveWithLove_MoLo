@@ -68,6 +68,7 @@ export interface LogEventPayload {
 }
 
 export interface BridgeSnapshot {
+  state_rev?: number;
   state: BridgeConnectionState;
   pid: number | null;
   message: string | null;
@@ -78,21 +79,29 @@ export interface BridgeSnapshot {
 }
 
 export interface BridgeStatusEvent {
+  state_rev?: number;
   state: BridgeConnectionState;
   pid: number | null;
   message: string | null;
 }
 
 export interface HeartbeatEvent {
+  state_rev?: number;
   uptime_ms: number;
   active_modules: string[];
   count: number;
 }
 
 export interface PongEvent {
+  state_rev?: number;
   nonce: string;
   rtt_ms: number;
   core_uptime_ms: number;
+}
+
+export interface UiResyncPayload {
+  bridge_state_rev: number;
+  net_state_rev: number;
 }
 
 export interface LaunchResult {
@@ -148,7 +157,102 @@ export interface SocialProfileConfig {
   net_enabled?: boolean;
   server_url?: string | null;
   fos_encoding?: string | null;
-  ignore_list?: number[];
+  ignore_list?: string[];
+}
+
+export type NetStatus =
+  | { kind: "offline" }
+  | { kind: "connecting" }
+  | { kind: "solving_pow" }
+  | { kind: "connected" }
+  | { kind: "reconnecting"; attempt: number; reason: string }
+  | { kind: "clock_error" }
+  | { kind: "revoked" }
+  | { kind: "replaced" }
+  | { kind: "update_required" }
+  | { kind: "rate_limited" };
+
+export type OutboxStatus =
+  | { kind: "pending" }
+  | { kind: "sending" }
+  | { kind: "failed"; reason: string };
+
+export interface OutboxEntry {
+  client_msg_id: string;
+  channel_id: number;
+  body: string;
+  created_ts_ms: number;
+  server_epoch: number;
+  acked_seq?: number | null;
+  status: OutboxStatus;
+}
+
+export interface CachedMessage {
+  channel_id: number;
+  seq: number;
+  ts_ms: number;
+  author_id: string;
+  author_tag: string;
+  edition: number;
+  callsign: string;
+  body: string;
+  gap_before?: boolean;
+}
+
+export interface IncomingSignal {
+  signal_id: string;
+  from_peer_id: string;
+  from_tag: string;
+  from_callsign: string;
+  from_edition: number;
+  kind: number;
+  payload_utf8: string;
+  ts_ms: number;
+}
+
+export interface UiPeerEntry {
+  peer_id: string;
+  peer_tag: string;
+  callsign: string;
+  edition: number;
+  in_game: boolean;
+  allow_invites: boolean;
+  location: string;
+}
+
+export interface UiPresenceResponse {
+  server_ts_ms: number;
+  online_total: number;
+  in_game_total: number;
+  page: number;
+  items: UiPeerEntry[];
+}
+
+export interface NetSnapshot {
+  state_rev: number;
+  status: NetStatus;
+  server_url: string | null;
+  net_enabled: boolean;
+  peer_id: string | null;
+  peer_tag: string | null;
+  active_channel_id: number;
+  online_total: number;
+  in_game_total: number;
+  read_only: boolean;
+  motd: string;
+  min_client_ver: number;
+  update_recommended: boolean;
+  clock_offset_ms: number;
+  channel_slowmodes: [number, number, number];
+  unread_counts: [number, number, number];
+  messages: [CachedMessage[], CachedMessage[], CachedMessage[]];
+  outbox: OutboxEntry[];
+  pending_invites: IncomingSignal[];
+  presence: UiPeerEntry[];
+  presence_total: number;
+  presence_in_game_total: number;
+  current_location: string | null;
+  last_notice: string | null;
 }
 
 export interface GameIniSettings {
@@ -197,4 +301,10 @@ export interface BridgeListeners {
   onHeartbeat: (ev: HeartbeatEvent) => void;
   onLog: (ev: LogEventPayload) => void;
   onPong: (ev: PongEvent) => void;
+  onResync?: (ev: UiResyncPayload) => void;
+}
+
+export interface NetListeners {
+  onStateDirty: (stateRev: number) => void;
+  onResync: (ev: UiResyncPayload) => void;
 }

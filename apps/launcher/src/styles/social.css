@@ -131,3 +131,25 @@
   flex-direction: column;
   gap: 6px;
 }
+
+.chat-gap-divider {
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 4px;
+  margin: 4px 0 6px;
+}
+
+.chat-outbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+}
+
+.chat-msg-outbox {
+  opacity: 0.85;
+  border-style: dashed;
+}

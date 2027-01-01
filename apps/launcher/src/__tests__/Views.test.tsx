@@ -10,6 +10,7 @@ import type {
   GameInstallation,
   IniReadResponse,
   MoLoProfile,
+  NetSnapshot,
   PluginEntry,
   ProfilesState,
   SocialProfileConfig,
@@ -35,11 +36,67 @@ const mockRestoreIni = vi.fn<(id: string) => Promise<IniReadResponse>>();
 const mockListPlugins = vi.fn<(id: string) => Promise<PluginEntry[]>>();
 const mockGetSocial = vi.fn<() => Promise<SocialProfileConfig>>();
 const mockSaveSocial = vi.fn<(p: SocialProfileConfig) => Promise<SocialProfileConfig>>();
+const mockNetSyncState = vi.fn<() => Promise<NetSnapshot>>();
+const mockNetSendSignal = vi.fn<(target: string, kind: 1 | 2, payload?: string) => Promise<void>>();
+const mockNetDismissInvite = vi.fn<(id: string) => Promise<void>>();
 
 let capturedListeners: BridgeListeners | null = null;
 
+const offlineNetSnapshot: NetSnapshot = {
+  state_rev: 1,
+  status: { kind: "offline" },
+  server_url: null,
+  net_enabled: true,
+  peer_id: null,
+  peer_tag: null,
+  active_channel_id: 0,
+  online_total: 0,
+  in_game_total: 0,
+  read_only: false,
+  motd: "",
+  min_client_ver: 0,
+  update_recommended: false,
+  clock_offset_ms: 0,
+  channel_slowmodes: [0, 0, 0],
+  unread_counts: [0, 0, 0],
+  messages: [[], [], []],
+  outbox: [],
+  pending_invites: [],
+  presence: [],
+  presence_total: 0,
+  presence_in_game_total: 0,
+  current_location: null,
+  last_notice: null,
+};
+
 vi.mock("../api", () => ({
   isTauriRuntime: () => false,
+  EMPTY_NET_SNAPSHOT: {
+    state_rev: 0,
+    status: { kind: "offline" },
+    server_url: null,
+    net_enabled: true,
+    peer_id: null,
+    peer_tag: null,
+    active_channel_id: 0,
+    online_total: 0,
+    in_game_total: 0,
+    read_only: false,
+    motd: "",
+    min_client_ver: 0,
+    update_recommended: false,
+    clock_offset_ms: 0,
+    channel_slowmodes: [0, 0, 0],
+    unread_counts: [0, 0, 0],
+    messages: [[], [], []],
+    outbox: [],
+    pending_invites: [],
+    presence: [],
+    presence_total: 0,
+    presence_in_game_total: 0,
+    current_location: null,
+    last_notice: null,
+  },
   discoverInstallations: () => mockDiscover(),
   getBridgeState: () => mockGetBridge(),
   launchGame: (id: string, profileId?: string | null) => mockLaunch(id, profileId),
@@ -60,6 +117,24 @@ vi.mock("../api", () => ({
   listInstallationPlugins: (id: string) => mockListPlugins(id),
   getSocialProfile: () => mockGetSocial(),
   saveSocialProfile: (p: SocialProfileConfig) => mockSaveSocial(p),
+  netSyncState: () => mockNetSyncState(),
+  netSwitchChannel: vi.fn().mockResolvedValue(undefined),
+  netMarkRead: vi.fn().mockResolvedValue(undefined),
+  netSendMessage: vi.fn().mockResolvedValue("1"),
+  netRetryOutbox: vi.fn().mockResolvedValue(undefined),
+  netLoadOlder: vi.fn().mockResolvedValue(0),
+  netFetchPresence: vi.fn().mockResolvedValue({
+    server_ts_ms: 0,
+    online_total: 0,
+    in_game_total: 0,
+    page: 0,
+    items: [],
+  }),
+  netSendSignal: (target: string, kind: 1 | 2, payload?: string) =>
+    mockNetSendSignal(target, kind, payload),
+  netDismissInvite: (id: string) => mockNetDismissInvite(id),
+  netManualReconnect: vi.fn().mockResolvedValue(undefined),
+  subscribeNetEvents: vi.fn().mockResolvedValue(() => {}),
   minimizeWindow: vi.fn().mockResolvedValue(undefined),
   toggleMaximizeWindow: vi.fn().mockResolvedValue(undefined),
   closeWindow: vi.fn().mockResolvedValue(undefined),
@@ -192,8 +267,17 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     mockGetSocial.mockResolvedValue({
       callsign: "Курьер",
       share_game_activity: true,
+      share_save_location: false,
+      allow_invites: true,
+      net_enabled: true,
+      server_url: null,
+      fos_encoding: null,
+      ignore_list: [],
     });
     mockSaveSocial.mockImplementation(async (p) => p);
+    mockNetSyncState.mockResolvedValue(offlineNetSnapshot);
+    mockNetSendSignal.mockResolvedValue(undefined);
+    mockNetDismissInvite.mockResolvedValue(undefined);
     mockRemoveCustom.mockResolvedValue(undefined);
     mockPing.mockResolvedValueOnce({ nonce: "p1", rtt_ms: 2, core_uptime_ms: 1000 });
     mockPing.mockResolvedValueOnce({ nonce: "p2", rtt_ms: 6, core_uptime_ms: 2000 });
@@ -352,12 +436,12 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     expect(mockRemoveCustom).toHaveBeenCalledWith(pcrInstallation.install_path);
   });
 
-  it("saves callsign in Companions, shows honest offline badge without fake bots, and enforces seq & 280-char limit in GlobalChatDock", async () => {
+  it("saves callsign and offline toggle in Companions, switches 3 channels, and enforces dual 280 chars / 1024 B limit in GlobalChatDock", async () => {
     const user = userEvent.setup();
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: /^Сообщники$/i }));
-    expect(await screen.findByText(/Офлайн · локальный режим v0.2/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Автономный режим \(0 сокетов\)/i)).toBeInTheDocument();
     expect(screen.getAllByText(/В лаунчере/i).length).toBeGreaterThanOrEqual(1);
 
     const callsignInput = screen.getByLabelText(/Позывной/i);
@@ -365,20 +449,22 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     // 25 Unicode scalar values must disable save button even with astral emoji
     fireEvent.change(callsignInput, { target: { value: "🔥".repeat(25) } });
     expect(screen.getByText("25/24")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Сохранить позывной/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Сохранить профиль/i })).toBeDisabled();
 
     await user.clear(callsignInput);
     await user.type(callsignInput, "Рейнджер-6");
-    await user.click(screen.getByRole("button", { name: /Сохранить позывной/i }));
+    await user.click(screen.getByLabelText(/Автономный режим/i));
+    await user.click(screen.getByRole("button", { name: /Сохранить профиль/i }));
 
     expect(mockSaveSocial).toHaveBeenCalledWith(
       expect.objectContaining({
         callsign: "Рейнджер-6",
         share_game_activity: true,
+        net_enabled: false,
       }),
     );
 
-    // Open Global Chat Dock from TitleBar
+    // Open Global Chat Dock from TitleBar and switch channels
     await user.click(screen.getByRole("button", { name: /Глобальный чат/i }));
     const chatInput = await screen.findByPlaceholderText(/Сообщение в #мохаве-общий/i);
 
@@ -387,13 +473,94 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
 
     expect(await screen.findByText("Привет, Мохаве!")).toBeInTheDocument();
     expect(screen.getByText(/seq #1/i)).toBeInTheDocument();
-    expect(screen.getAllByText("Рейнджер-6").length).toBeGreaterThanOrEqual(1);
 
-    // 281 chars must be rejected
-    const tooLong = "а".repeat(281);
-    fireEvent.change(chatInput, { target: { value: tooLong } });
+    // Switch to #моды-и-сборки tab
+    await user.click(screen.getByRole("tab", { name: /#моды-и-сборки/i }));
+    const ch1Input = await screen.findByPlaceholderText(/Сообщение в #моды-и-сборки/i);
+
+    // 260 4-byte astral emoji = 260 chars <= 280 BUT 1040 UTF-8 bytes > 1024 B -> MUST be rejected!
+    const tooManyBytes = "🔥".repeat(260);
+    fireEvent.change(ch1Input, {
+      target: { value: tooManyBytes },
+    });
     await user.click(screen.getByRole("button", { name: /^Отправить$/i }));
-    expect(await screen.findByText(/не может превышать 280 символов/i)).toBeInTheDocument();
+    expect(await screen.findByText(/280 символов и 1024 байта/i)).toBeInTheDocument();
+  });
+
+  it("renders connected TitleBar badge, #XXXX mentions, Wave reply toast, and ReadOnly INI confirmation dialog", async () => {
+    const user = userEvent.setup();
+    mockReadIni.mockResolvedValue({
+      ...baseIniResponse,
+      fallout_ini_readonly: true,
+      is_readonly: true,
+    });
+    mockNetSyncState.mockResolvedValue({
+      ...offlineNetSnapshot,
+      state_rev: 5,
+      status: { kind: "connected" },
+      server_url: "wss://chat.mojavewithlove.org",
+      peer_id: "18446744073709551615",
+      peer_tag: "ABCD",
+      online_total: 42,
+      in_game_total: 17,
+      motd: "Добро пожаловать в Мохаве!",
+      unread_counts: [0, 3, 1],
+      messages: [
+        [
+          {
+            channel_id: 0,
+            seq: 10,
+            ts_ms: 1700000000000,
+            author_id: "9007199254740999",
+            author_tag: "BEEF",
+            edition: 1,
+            callsign: "Бун",
+            body: "Привет @Курьер#ABCD, готов к вылазке?",
+            gap_before: false,
+          },
+        ],
+        [],
+        [],
+      ],
+      pending_invites: [
+        {
+          signal_id: "18446744073709551001",
+          from_peer_id: "9007199254740999",
+          from_tag: "BEEF",
+          from_callsign: "Бун",
+          from_edition: 1,
+          kind: 2,
+          payload_utf8: "",
+          ts_ms: 1700000000000,
+        },
+      ],
+    });
+
+    render(<App />);
+
+    // TitleBar online badge + unread pill (3 + 1 = 4)
+    expect(await screen.findByText(/● 42 в сети · 17 в Мохаве/i)).toBeInTheDocument();
+
+    // Open GlobalChatDock -> verify MOTD, @mention highlight, #BEEF click, and Wave reply
+    await user.click(screen.getByRole("button", { name: /Глобальный чат/i }));
+    expect(await screen.findByText("Добро пожаловать в Мохаве!")).toBeInTheDocument();
+    const mentionBody = screen.getByText(/Привет @Курьер#ABCD/i);
+    expect(mentionBody.closest("article")).toHaveClass("mention");
+
+    await user.click(screen.getByRole("button", { name: /Махнуть в ответ/i }));
+    expect(mockNetSendSignal).toHaveBeenCalledWith("9007199254740999", 2, undefined);
+    expect(mockNetDismissInvite).toHaveBeenCalledWith("18446744073709551001");
+
+    // ReadOnly INI requires explicit confirmation before saveGameIni is called
+    await user.click(screen.getByRole("button", { name: /^Настройки игры$/i }));
+    expect(await screen.findByText(/Только чтение \(Read-Only\)/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Сохранить \(с автобэкапом\)/i }));
+    expect(mockSaveIni).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /Да, сохранить и вернуть Read-Only/i }),
+    );
+    expect(mockSaveIni).toHaveBeenCalledTimes(1);
   });
 
   it("filters, searches, clears logs, and displays average Ping RTT in DiagnosticsView", async () => {

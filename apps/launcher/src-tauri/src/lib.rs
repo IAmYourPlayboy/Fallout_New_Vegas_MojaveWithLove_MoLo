@@ -14,6 +14,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use config::load_config;
+use net::actor::{spawn_net_actor, NetActorConfig};
+use net::ui_gate::spawn_ui_gate;
 use state::{AppState, EXIT_CLEANING_UP, EXIT_READY, EXIT_RUNNING};
 use tauri::Manager;
 
@@ -40,12 +43,58 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
+        .setup(|app| {
+            let st = app.state::<AppState>();
+            let initial_social = load_config(&st.data_dir)
+                .map(|c| c.social)
+                .unwrap_or_default();
+            let fos_arc = Arc::clone(&st.fos_source);
+            let net_cfg = NetActorConfig::production(
+                st.data_dir.clone(),
+                initial_social,
+                fos_arc,
+                Arc::clone(&st.pow_cancel),
+            );
+            let net_handle = tauri::async_runtime::block_on(async { spawn_net_actor(net_cfg) });
+            let net_rx = net_handle.subscribe();
+
+            // Unconditional UiGate: initialized even when net_enabled = false so ALL bridge:* and net:* flow here
+            let ui_gate = spawn_ui_gate(app.handle().clone(), Arc::clone(&st.in_game), net_rx);
+            let _ = st.ui_gate.set(ui_gate);
+            let _ = st.net.set(net_handle.clone());
+
+            // Lazy 20s FOS refresh poller (strictly no-op when !in_game; reads <= 4KB via spawn_blocking)
+            let fos_bg = Arc::clone(&st.fos_source);
+            let net_bg = net_handle;
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(20));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    if fos_bg.refresh_if_due(false).await {
+                        net_bg.notify_activity_changed().await;
+                    }
+                }
+            });
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::discover_installations,
             commands::add_custom_installation,
             commands::remove_custom_installation,
             commands::get_social_profile,
             commands::save_social_profile,
+            commands::net_sync_state,
+            commands::net_switch_channel,
+            commands::net_mark_read,
+            commands::net_send_message,
+            commands::net_retry_outbox,
+            commands::net_load_older,
+            commands::net_fetch_presence,
+            commands::net_send_signal,
+            commands::net_dismiss_invite,
+            commands::net_manual_reconnect,
             commands::list_profiles,
             commands::create_profile,
             commands::update_profile,
@@ -95,6 +144,9 @@ pub fn run() {
                             let pipe = st.active_pipe.lock().await.take();
                             if let Some(p) = pipe {
                                 p.shutdown();
+                            }
+                            if let Some(net) = st.net.get() {
+                                net.flush_and_shutdown().await;
                             }
                         }
                     })

@@ -46,6 +46,7 @@ export interface UseMoLoBridgeResult {
 const MAX_PING_SAMPLES = 10;
 
 const INITIAL_BRIDGE: BridgeSnapshot = {
+  state_rev: 0,
   state: "offline",
   pid: null,
   message: null,
@@ -64,6 +65,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
   const [pinging, setPinging] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const seenPingNoncesRef = useRef<Set<string>>(new Set());
+  const stateRevRef = useRef<number>(0);
 
   const appendPingSample = useCallback((nonce: string, rttMs: number) => {
     if (nonce.length > 0) {
@@ -107,11 +109,41 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
     let active = true;
     let receivedLiveEvent = false;
 
+    const acceptRev = (evRev: number | undefined): boolean => {
+      if (evRev === undefined || evRev === 0) {
+        return true;
+      }
+      if (evRev < stateRevRef.current) {
+        return false;
+      }
+      stateRevRef.current = evRev;
+      return true;
+    };
+
+    const syncSnapshot = () => {
+      void getBridgeState()
+        .then((snap) => {
+          if (!active) {
+            return;
+          }
+          const snapRev = snap.state_rev ?? 0;
+          if (snapRev >= stateRevRef.current || !receivedLiveEvent) {
+            stateRevRef.current = Math.max(stateRevRef.current, snapRev);
+            setBridge(snap);
+          }
+        })
+        .catch(() => {});
+    };
+
     void subscribeBridgeEvents({
       onStatus: (ev) => {
+        if (!acceptRev(ev.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: ev.state_rev ?? prev.state_rev,
           state: ev.state,
           pid: ev.pid,
           message: ev.message,
@@ -127,9 +159,13 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         }));
       },
       onHeartbeat: (hb) => {
+        if (!acceptRev(hb.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: hb.state_rev ?? prev.state_rev,
           heartbeat_count: hb.count,
           last_uptime_ms: hb.uptime_ms,
         }));
@@ -142,8 +178,16 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         }));
       },
       onPong: (pong) => {
+        if (!acceptRev(pong.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         appendPingSample(pong.nonce, pong.rtt_ms);
+      },
+      onResync: (ev) => {
+        if (ev.bridge_state_rev > stateRevRef.current) {
+          syncSnapshot();
+        }
       },
     }).then((fn) => {
       if (!active) {
@@ -151,13 +195,9 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         return;
       }
       unlisten = fn;
-      void getBridgeState()
-        .then((snap) => {
-          if (active && !receivedLiveEvent) {
-            setBridge(snap);
-          }
-        })
-        .catch(() => {});
+      if (!receivedLiveEvent) {
+        syncSnapshot();
+      }
     });
 
     return () => {
@@ -207,7 +247,8 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
       setActionError(null);
       seenPingNoncesRef.current.clear();
       setPingSamples([]);
-      setBridge({
+      setBridge((prev) => ({
+        state_rev: prev.state_rev,
         state: "launching",
         pid: null,
         message: RU.bridge.launchingMessage,
@@ -215,7 +256,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         heartbeat_count: 0,
         last_uptime_ms: null,
         logs: [],
-      });
+      }));
       try {
         const res = await launchGame(selectedInstallation.id, profileId ?? null);
         setBridge((prev) => ({

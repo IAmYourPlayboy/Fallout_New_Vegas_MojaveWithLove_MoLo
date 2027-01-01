@@ -46,6 +46,7 @@ export function IniSettingsView({
   const [heightText, setHeightText] = useState<string>(String(draft.height));
   const [worldFovText, setWorldFovText] = useState<string>(String(draft.world_fov));
   const [fpFovText, setFpFovText] = useState<string>(String(draft.first_person_fov));
+  const [confirmReadOnly, setConfirmReadOnly] = useState<boolean>(false);
 
   useEffect(() => {
     setWidthText(String(draft.width));
@@ -75,6 +76,15 @@ export function IniSettingsView({
     }
   };
 
+  const handleSaveClick = () => {
+    if (response?.is_readonly && !confirmReadOnly) {
+      setConfirmReadOnly(true);
+      return;
+    }
+    setConfirmReadOnly(false);
+    void onSave();
+  };
+
   return (
     <>
       <div className="page-header">
@@ -87,7 +97,10 @@ export function IniSettingsView({
             type="button"
             className="btn"
             disabled={loading || saving}
-            onClick={() => void onReload()}
+            onClick={() => {
+              setConfirmReadOnly(false);
+              void onReload();
+            }}
           >
             {RU.ini.reloadBtn}
           </button>
@@ -95,7 +108,7 @@ export function IniSettingsView({
             type="button"
             className="btn btn-primary"
             disabled={loading || saving}
-            onClick={() => void onSave()}
+            onClick={handleSaveClick}
           >
             {saving ? RU.ini.savingBtn : RU.ini.saveBtn}
           </button>
@@ -105,18 +118,52 @@ export function IniSettingsView({
       {error ? <div className="banner banner-err">{error}</div> : null}
       {notice ? <div className="banner banner-ok">{notice}</div> : null}
 
+      {confirmReadOnly ? (
+        <div className="panel" role="alertdialog" aria-label={RU.ini.readonlyConfirmTitle}>
+          <h2 className="panel-title">{RU.ini.readonlyConfirmTitle}</h2>
+          <p className="muted" style={{ margin: "6px 0 10px" }}>
+            {RU.ini.readonlyConfirmBody}
+          </p>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving}
+              onClick={() => {
+                setConfirmReadOnly(false);
+                void onSave();
+              }}
+            >
+              {RU.ini.readonlyConfirmProceed}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setConfirmReadOnly(false)}
+            >
+              {RU.ini.readonlyConfirmCancel}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {response ? (
         <div className="panel">
           <div className="panel-header">
             <span className="muted mono">
               {RU.ini.dirLabel}: {response.ini_dir || "—"}
             </span>
-            <span className="badge">
-              {RU.ini.filesStatus(
-                response.fallout_ini_present,
-                response.fallout_prefs_present,
-              )}
-            </span>
+            <div className="btn-row">
+              {response.is_readonly ? (
+                <span className="badge badge-warn">{RU.ini.readonlyBadge}</span>
+              ) : null}
+              <span className="badge">
+                {RU.ini.filesStatus(
+                  response.fallout_ini_present,
+                  response.fallout_prefs_present,
+                )}
+              </span>
+            </div>
           </div>
           {!response.fallout_ini_present && !response.fallout_prefs_present ? (
             <div className="banner banner-warn">{RU.ini.dirMissingBanner}</div>
