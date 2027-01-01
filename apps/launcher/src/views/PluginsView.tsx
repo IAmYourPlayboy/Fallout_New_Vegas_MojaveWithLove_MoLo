@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 
-import type { GameInstallation, PluginEntry } from "../api/tauri";
+import type { GameInstallation, PluginEntry } from "../api";
 import { RU } from "../i18n/ru";
 
 export interface PluginsViewProps {

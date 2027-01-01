@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import type { GameIniSettings, IniReadResponse } from "../api/tauri";
+import type { GameIniSettings, IniReadResponse } from "../api";
 import { RU } from "../i18n/ru";
 
 export interface IniSettingsViewProps {

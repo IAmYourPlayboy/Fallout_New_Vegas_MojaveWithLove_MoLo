@@ -8,6 +8,8 @@ use crate::discovery::resolve_documents_dir;
 use crate::error::MoLoError;
 use crate::launcher::bootstrap::now_unix_ms;
 
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GameIniSettings {
     pub width: u32,
@@ -50,6 +52,9 @@ pub struct IniReadResponse {
     pub ini_dir: String,
     pub fallout_ini_present: bool,
     pub fallout_prefs_present: bool,
+    pub fallout_ini_readonly: bool,
+    pub fallout_prefs_readonly: bool,
+    pub is_readonly: bool,
     pub settings: GameIniSettings,
     pub backups: Vec<IniBackupInfo>,
 }
@@ -63,6 +68,25 @@ pub fn default_ini_dir() -> Result<PathBuf, MoLoError> {
 
 fn backups_root(data_dir: &Path) -> PathBuf {
     data_dir.join("backups").join("ini")
+}
+
+fn is_file_readonly(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false)
+}
+
+fn set_file_readonly(path: &Path, readonly: bool) -> Result<(), MoLoError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut perms = fs::metadata(path)?.permissions();
+    if perms.readonly() != readonly {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(readonly);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
 }
 
 fn get_ini_key(content: &str, target_section: &str, target_key: &str) -> Option<String> {
@@ -89,6 +113,7 @@ fn get_ini_key(content: &str, target_section: &str, target_key: &str) -> Option<
 }
 
 pub fn set_ini_key(content: &str, target_section: &str, target_key: &str, value: &str) -> String {
+    let had_bom = content.starts_with('\u{feff}');
     let clean = content.strip_prefix('\u{feff}').unwrap_or(content);
     let newline = if clean.contains("\r\n") || clean.is_empty() {
         "\r\n"
@@ -127,8 +152,14 @@ pub fn set_ini_key(content: &str, target_section: &str, target_key: &str, value:
         {
             if let Some((k, _)) = raw_line.split_once('=') {
                 if k.trim().eq_ignore_ascii_case(target_key) {
-                    *raw_line = format!("{target_key}={value}");
-                    let mut out = lines.join(newline);
+                    // Preserve original key spelling & casing in the user's INI file
+                    let preserved_key = k.trim_end();
+                    *raw_line = format!("{preserved_key}={value}");
+                    let mut out = String::new();
+                    if had_bom {
+                        out.push('\u{feff}');
+                    }
+                    out.push_str(&lines.join(newline));
                     out.push_str(newline);
                     return out;
                 }
@@ -156,7 +187,11 @@ pub fn set_ini_key(content: &str, target_section: &str, target_key: &str, value:
         lines.push(format!("{target_key}={value}"));
     }
 
-    let mut out = lines.join(newline);
+    let mut out = String::new();
+    if had_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str(&lines.join(newline));
     out.push_str(newline);
     out
 }
@@ -180,7 +215,8 @@ fn parse_settings(ini_content: &str, prefs_content: &str) -> GameIniSettings {
         .filter(|&h| (480..=4320).contains(&h))
         .unwrap_or(defaults.height);
     let fullscreen = parse_bool_ini(
-        get_ini_key(prefs_content, "Display", "bFull Screen"),
+        get_ini_key(prefs_content, "Display", "bFull Screen")
+            .or_else(|| get_ini_key(ini_content, "Display", "bFull Screen")),
         defaults.fullscreen,
     );
     let vsync = parse_bool_ini(
@@ -188,6 +224,7 @@ fn parse_settings(ini_content: &str, prefs_content: &str) -> GameIniSettings {
         defaults.vsync,
     );
     let world_fov = get_ini_key(ini_content, "Display", "fDefaultWorldFOV")
+        .or_else(|| get_ini_key(ini_content, "Display", "fDefaultFOV"))
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|&f| (55.0..=120.0).contains(&f))
         .unwrap_or(defaults.world_fov);
@@ -240,6 +277,9 @@ pub fn list_ini_backups_in_dir(data_dir: &Path) -> Result<Vec<IniBackupInfo>, Mo
         let Some(id) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if validate_safe_single_segment_id(id, "резервной копии INI").is_err() {
+            continue;
+        }
         let created_unix_ms = id
             .split('_')
             .next()
@@ -268,20 +308,32 @@ fn create_backup_if_any(ini_dir: &Path, data_dir: &Path) -> Result<(), MoLoError
     fs::create_dir_all(&backup_dir)?;
     if ini_path.is_file() {
         fs::copy(&ini_path, backup_dir.join("Fallout.ini"))?;
+        let _ = set_file_readonly(&backup_dir.join("Fallout.ini"), false);
     }
     if prefs_path.is_file() {
         fs::copy(&prefs_path, backup_dir.join("FalloutPrefs.ini"))?;
+        let _ = set_file_readonly(&backup_dir.join("FalloutPrefs.ini"), false);
     }
     Ok(())
 }
 
-fn bytes_to_latin1(bytes: &[u8]) -> String {
-    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    clean.iter().map(|&b| char::from(b)).collect()
+fn decode_ini_bytes(bytes: &[u8]) -> (bool, String) {
+    let (had_bom, clean) = match bytes.strip_prefix(UTF8_BOM) {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+    let text = clean.iter().map(|&b| char::from(b)).collect();
+    (had_bom, text)
 }
 
-fn latin1_to_bytes(s: &str) -> Vec<u8> {
-    s.chars().map(|c| c as u8).collect()
+fn encode_ini_bytes(had_bom: bool, s: &str) -> Vec<u8> {
+    let clean = s.strip_prefix('\u{feff}').unwrap_or(s);
+    let mut out = Vec::with_capacity(clean.len() + if had_bom { UTF8_BOM.len() } else { 0 });
+    if had_bom {
+        out.extend_from_slice(UTF8_BOM);
+    }
+    out.extend(clean.chars().map(|c| c as u8));
+    out
 }
 
 pub fn read_game_ini_in_dir(ini_dir: &Path, data_dir: &Path) -> Result<IniReadResponse, MoLoError> {
@@ -289,14 +341,16 @@ pub fn read_game_ini_in_dir(ini_dir: &Path, data_dir: &Path) -> Result<IniReadRe
     let prefs_path = ini_dir.join("FalloutPrefs.ini");
     let fallout_ini_present = ini_path.is_file();
     let fallout_prefs_present = prefs_path.is_file();
+    let fallout_ini_readonly = fallout_ini_present && is_file_readonly(&ini_path);
+    let fallout_prefs_readonly = fallout_prefs_present && is_file_readonly(&prefs_path);
 
     let ini_raw = if fallout_ini_present {
-        bytes_to_latin1(&fs::read(&ini_path)?)
+        decode_ini_bytes(&fs::read(&ini_path)?).1
     } else {
         String::new()
     };
     let prefs_raw = if fallout_prefs_present {
-        bytes_to_latin1(&fs::read(&prefs_path)?)
+        decode_ini_bytes(&fs::read(&prefs_path)?).1
     } else {
         String::new()
     };
@@ -305,9 +359,62 @@ pub fn read_game_ini_in_dir(ini_dir: &Path, data_dir: &Path) -> Result<IniReadRe
         ini_dir: ini_dir.to_string_lossy().to_string(),
         fallout_ini_present,
         fallout_prefs_present,
+        fallout_ini_readonly,
+        fallout_prefs_readonly,
+        is_readonly: fallout_ini_readonly || fallout_prefs_readonly,
         settings: parse_settings(&ini_raw, &prefs_raw),
         backups: list_ini_backups_in_dir(data_dir)?,
     })
+}
+
+fn write_ini_pair_transactional(
+    ini_path: &Path,
+    orig_ini_bytes: &[u8],
+    new_ini_bytes: &[u8],
+    was_ini_readonly: bool,
+    prefs_path: &Path,
+    new_prefs_bytes: &[u8],
+    was_prefs_readonly: bool,
+) -> Result<(), MoLoError> {
+    if was_ini_readonly {
+        set_file_readonly(ini_path, false)?;
+    }
+    if let Err(err) = atomic_write_bytes(ini_path, new_ini_bytes) {
+        if was_ini_readonly {
+            let _ = set_file_readonly(ini_path, true);
+        }
+        return Err(err);
+    }
+
+    if was_prefs_readonly {
+        if let Err(err) = set_file_readonly(prefs_path, false) {
+            let _ = atomic_write_bytes(ini_path, orig_ini_bytes);
+            if was_ini_readonly {
+                let _ = set_file_readonly(ini_path, true);
+            }
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = atomic_write_bytes(prefs_path, new_prefs_bytes) {
+        let _ = set_file_readonly(ini_path, false);
+        let _ = atomic_write_bytes(ini_path, orig_ini_bytes);
+        if was_ini_readonly {
+            let _ = set_file_readonly(ini_path, true);
+        }
+        if was_prefs_readonly {
+            let _ = set_file_readonly(prefs_path, true);
+        }
+        return Err(err);
+    }
+
+    if was_ini_readonly {
+        let _ = set_file_readonly(ini_path, true);
+    }
+    if was_prefs_readonly {
+        let _ = set_file_readonly(prefs_path, true);
+    }
+    Ok(())
 }
 
 pub fn save_game_ini_in_dir(
@@ -331,34 +438,31 @@ pub fn save_game_ini_in_dir(
 
     let ini_path = ini_dir.join("Fallout.ini");
     let prefs_path = ini_dir.join("FalloutPrefs.ini");
+    if !ini_path.is_file() || !prefs_path.is_file() {
+        return Err(MoLoError::Validation(
+            "Файлы Fallout.ini и FalloutPrefs.ini ещё не созданы игрой — запустите Fallout: New Vegas один раз перед сохранением настроек."
+                .to_string(),
+        ));
+    }
 
-    // Read raw bytes via lossless 1:1 Latin-1 mapping so both UTF-8 and Windows-1251 comments survive intact
-    let mut ini_content = if ini_path.is_file() {
-        bytes_to_latin1(&fs::read(&ini_path)?)
-    } else {
-        String::new()
-    };
-    let mut prefs_content = if prefs_path.is_file() {
-        bytes_to_latin1(&fs::read(&prefs_path)?)
-    } else {
-        String::new()
-    };
+    let was_ini_readonly = is_file_readonly(&ini_path);
+    let was_prefs_readonly = is_file_readonly(&prefs_path);
+
+    let orig_ini_bytes = fs::read(&ini_path)?;
+    let orig_prefs_bytes = fs::read(&prefs_path)?;
+    let (had_ini_bom, mut ini_content) = decode_ini_bytes(&orig_ini_bytes);
+    let (had_prefs_bom, mut prefs_content) = decode_ini_bytes(&orig_prefs_bytes);
 
     create_backup_if_any(ini_dir, data_dir)?;
-    fs::create_dir_all(ini_dir)?;
 
-    ini_content = set_ini_key(
-        &ini_content,
-        "Display",
-        "fDefaultWorldFOV",
-        &format!("{:.1}", settings.world_fov),
-    );
-    ini_content = set_ini_key(
-        &ini_content,
-        "Display",
-        "fDefault1stPersonFOV",
-        &format!("{:.1}", settings.first_person_fov),
-    );
+    let world_fov_str = format!("{:.4}", settings.world_fov);
+    let fp_fov_str = format!("{:.4}", settings.first_person_fov);
+    let fullscreen_str = if settings.fullscreen { "1" } else { "0" };
+
+    ini_content = set_ini_key(&ini_content, "Display", "fDefaultFOV", &world_fov_str);
+    ini_content = set_ini_key(&ini_content, "Display", "fDefaultWorldFOV", &world_fov_str);
+    ini_content = set_ini_key(&ini_content, "Display", "fDefault1stPersonFOV", &fp_fov_str);
+    ini_content = set_ini_key(&ini_content, "Display", "bFull Screen", fullscreen_str);
     ini_content = set_ini_key(
         &ini_content,
         "General",
@@ -415,12 +519,7 @@ pub fn save_game_ini_in_dir(
         "iSize H",
         &settings.height.to_string(),
     );
-    prefs_content = set_ini_key(
-        &prefs_content,
-        "Display",
-        "bFull Screen",
-        if settings.fullscreen { "1" } else { "0" },
-    );
+    prefs_content = set_ini_key(&prefs_content, "Display", "bFull Screen", fullscreen_str);
     prefs_content = set_ini_key(
         &prefs_content,
         "Display",
@@ -428,8 +527,18 @@ pub fn save_game_ini_in_dir(
         if settings.vsync { "1" } else { "0" },
     );
 
-    atomic_write_bytes(&ini_path, &latin1_to_bytes(&ini_content))?;
-    atomic_write_bytes(&prefs_path, &latin1_to_bytes(&prefs_content))?;
+    let new_ini_bytes = encode_ini_bytes(had_ini_bom, &ini_content);
+    let new_prefs_bytes = encode_ini_bytes(had_prefs_bom, &prefs_content);
+
+    write_ini_pair_transactional(
+        &ini_path,
+        &orig_ini_bytes,
+        &new_ini_bytes,
+        was_ini_readonly,
+        &prefs_path,
+        &new_prefs_bytes,
+        was_prefs_readonly,
+    )?;
 
     read_game_ini_in_dir(ini_dir, data_dir)
 }
@@ -447,16 +556,67 @@ pub fn restore_ini_backup_in_dir(
         )));
     }
     fs::create_dir_all(ini_dir)?;
+    let ini_path = ini_dir.join("Fallout.ini");
+    let prefs_path = ini_dir.join("FalloutPrefs.ini");
     let bak_ini = backup_dir.join("Fallout.ini");
     let bak_prefs = backup_dir.join("FalloutPrefs.ini");
+
+    let was_ini_readonly = ini_path.is_file() && is_file_readonly(&ini_path);
+    let was_prefs_readonly = prefs_path.is_file() && is_file_readonly(&prefs_path);
+    let prev_ini_bytes = if ini_path.is_file() {
+        Some(fs::read(&ini_path)?)
+    } else {
+        None
+    };
+
     if bak_ini.is_file() {
         let bytes = fs::read(&bak_ini)?;
-        atomic_write_bytes(&ini_dir.join("Fallout.ini"), &bytes)?;
+        if was_ini_readonly {
+            set_file_readonly(&ini_path, false)?;
+        }
+        if let Err(err) = atomic_write_bytes(&ini_path, &bytes) {
+            if was_ini_readonly {
+                let _ = set_file_readonly(&ini_path, true);
+            }
+            return Err(err);
+        }
     }
+
     if bak_prefs.is_file() {
         let bytes = fs::read(&bak_prefs)?;
-        atomic_write_bytes(&ini_dir.join("FalloutPrefs.ini"), &bytes)?;
+        if was_prefs_readonly {
+            if let Err(err) = set_file_readonly(&prefs_path, false) {
+                if let Some(ref prev) = prev_ini_bytes {
+                    let _ = atomic_write_bytes(&ini_path, prev);
+                }
+                if was_ini_readonly {
+                    let _ = set_file_readonly(&ini_path, true);
+                }
+                return Err(err);
+            }
+        }
+        if let Err(err) = atomic_write_bytes(&prefs_path, &bytes) {
+            if let Some(ref prev) = prev_ini_bytes {
+                let _ = set_file_readonly(&ini_path, false);
+                let _ = atomic_write_bytes(&ini_path, prev);
+            }
+            if was_ini_readonly {
+                let _ = set_file_readonly(&ini_path, true);
+            }
+            if was_prefs_readonly {
+                let _ = set_file_readonly(&prefs_path, true);
+            }
+            return Err(err);
+        }
     }
+
+    if was_ini_readonly {
+        let _ = set_file_readonly(&ini_path, true);
+    }
+    if was_prefs_readonly {
+        let _ = set_file_readonly(&prefs_path, true);
+    }
+
     read_game_ini_in_dir(ini_dir, data_dir)
 }
 
@@ -467,7 +627,7 @@ mod tests {
 
     #[test]
     fn preserves_comments_order_crlf_and_bom_when_updating_ini() {
-        let original = "\u{feff}; User comment\r\n[General]\r\nSIntroMovie=Fallout INTRO Vsk.bik\r\nKeepMe=42\r\n\r\n[Display]\r\nfDefaultWorldFOV=75.0000\r\n";
+        let original = "\u{feff}; User comment\r\n[General]\r\nsIntroMovie=Fallout INTRO Vsk.bik\r\nKeepMe=42\r\n\r\n[Display]\r\nfDefaultWorldFOV=75.0000\r\n";
         let updated = set_ini_key(original, "Display", "fDefaultWorldFOV", "90.0");
         let updated = set_ini_key(&updated, "General", "SIntroMovie", "");
         let updated = set_ini_key(&updated, "Controls", "fForegroundMouseAccelBase", "0");
@@ -475,9 +635,9 @@ mod tests {
         assert!(updated.contains("; User comment\r\n"));
         assert!(updated.contains("KeepMe=42\r\n"));
         assert!(updated.contains("fDefaultWorldFOV=90.0\r\n"));
-        assert!(updated.contains("SIntroMovie=\r\n"));
+        assert!(updated.contains("sIntroMovie=\r\n"));
         assert!(updated.contains("[Controls]\r\nfForegroundMouseAccelBase=0\r\n"));
-        assert!(!updated.starts_with('\u{feff}'));
+        assert!(updated.starts_with('\u{feff}'));
     }
 
     #[test]
@@ -488,6 +648,7 @@ mod tests {
         let resp = read_game_ini_in_dir(&ini_dir, &data_dir).expect("read ok");
         assert!(!resp.fallout_ini_present);
         assert!(!resp.fallout_prefs_present);
+        assert!(!resp.is_readonly);
     }
 
     #[test]
@@ -550,6 +711,11 @@ mod tests {
         orig_bytes.extend_from_slice(cp1251_comment);
         orig_bytes.extend_from_slice(b"[Display]\r\nfDefaultWorldFOV=75.0\r\n");
         fs::write(ini_dir.join("Fallout.ini"), &orig_bytes).expect("write cp1251");
+        fs::write(
+            ini_dir.join("FalloutPrefs.ini"),
+            b"[Display]\r\niSize W=1920\r\niSize H=1080\r\nbFull Screen=1\r\niPresentInterval=1\r\n",
+        )
+        .expect("write prefs");
 
         let mut desired = GameIniSettings {
             world_fov: 90.0,
@@ -566,7 +732,7 @@ mod tests {
         // Toggling disable_mouse_accel back to false must restore all 4 keys
         desired.disable_mouse_accel = false;
         let _ = save_game_ini_in_dir(&ini_dir, &data_dir, &desired).expect("reset accel ok");
-        let reset_text = bytes_to_latin1(&fs::read(ini_dir.join("Fallout.ini")).expect("read"));
+        let (_, reset_text) = decode_ini_bytes(&fs::read(ini_dir.join("Fallout.ini")).expect("r"));
         assert_eq!(
             get_ini_key(&reset_text, "Controls", "fForegroundMouseAccelTop").as_deref(),
             Some("0.0250")
@@ -595,5 +761,102 @@ mod tests {
                 "Expected backup_id={bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn phase0b_readonly_ini_fov_fallback_bom_casing_no_stub_and_rollback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ini_dir = tmp.path().join("ini_pcr");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&ini_dir).expect("mkdir");
+
+        // Must refuse to create stub when either file is missing
+        assert!(save_game_ini_in_dir(&ini_dir, &data_dir, &GameIniSettings::default()).is_err());
+
+        let orig_ini = "\u{feff}[General]\r\nsIntroMovie=Fallout INTRO Vsk.bik\r\n[Display]\r\nbFull Screen=1\r\nfDefaultFOV=82.5000\r\n";
+        let orig_prefs =
+            "[Display]\r\niSize W=1280\r\niSize H=720\r\nbFull Screen=1\r\niPresentInterval=1\r\n";
+        fs::write(ini_dir.join("Fallout.ini"), orig_ini.as_bytes()).expect("write ini");
+        // Missing FalloutPrefs.ini must still refuse stub creation
+        assert!(save_game_ini_in_dir(&ini_dir, &data_dir, &GameIniSettings::default()).is_err());
+
+        fs::write(ini_dir.join("FalloutPrefs.ini"), orig_prefs.as_bytes()).expect("write prefs");
+
+        // Mark ONLY Fallout.ini ReadOnly (matching real SteamPCR D:\Документы\My Games\FalloutNV\Fallout.ini)
+        let mut perms = fs::metadata(ini_dir.join("Fallout.ini"))
+            .expect("meta")
+            .permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(ini_dir.join("Fallout.ini"), perms).expect("set ro");
+
+        let read = read_game_ini_in_dir(&ini_dir, &data_dir).expect("read ok");
+        assert!(read.is_readonly);
+        assert!(read.fallout_ini_readonly);
+        assert!(!read.fallout_prefs_readonly);
+        assert!((read.settings.world_fov - 82.5).abs() < 0.01);
+
+        let desired = GameIniSettings {
+            fullscreen: false,
+            world_fov: 90.0,
+            skip_intro_video: true,
+            ..read.settings.clone()
+        };
+        let saved =
+            save_game_ini_in_dir(&ini_dir, &data_dir, &desired).expect("save over readonly ok");
+        assert!(saved.is_readonly);
+        assert!(fs::metadata(ini_dir.join("Fallout.ini"))
+            .expect("m")
+            .permissions()
+            .readonly());
+        assert!(!fs::metadata(ini_dir.join("FalloutPrefs.ini"))
+            .expect("m")
+            .permissions()
+            .readonly());
+
+        let raw_ini = fs::read(ini_dir.join("Fallout.ini")).expect("read raw");
+        assert!(raw_ini.starts_with(UTF8_BOM), "UTF-8 BOM must be preserved");
+        let ini_str = String::from_utf8_lossy(&raw_ini);
+        assert!(
+            ini_str.contains("sIntroMovie=\r\n"),
+            "original key casing must be preserved"
+        );
+        assert!(ini_str.contains("fDefaultFOV=90.0000\r\n"));
+        assert!(ini_str.contains("fDefaultWorldFOV=90.0000\r\n"));
+        assert!(ini_str.contains("bFull Screen=0\r\n"));
+
+        // Restore over ReadOnly must succeed and preserve ReadOnly
+        let backup_id = saved.backups[0].id.clone();
+        let restored =
+            restore_ini_backup_in_dir(&ini_dir, &data_dir, &backup_id).expect("restore ro ok");
+        assert!(restored.is_readonly);
+        assert_eq!(
+            fs::read(ini_dir.join("Fallout.ini")).expect("r"),
+            orig_ini.as_bytes()
+        );
+
+        // Transactional rollback test: inject FalloutPrefs.ini failure (path is a directory)
+        let bad_prefs_dir = tmp.path().join("prefs_is_dir");
+        fs::create_dir_all(&bad_prefs_dir).expect("mkdir");
+        let rollback_err = write_ini_pair_transactional(
+            &ini_dir.join("Fallout.ini"),
+            orig_ini.as_bytes(),
+            b"MODIFIED",
+            true,
+            &bad_prefs_dir,
+            b"PREFS",
+            false,
+        );
+        assert!(rollback_err.is_err());
+        assert_eq!(
+            fs::read(ini_dir.join("Fallout.ini")).expect("rolled back"),
+            orig_ini.as_bytes()
+        );
+        assert!(fs::metadata(ini_dir.join("Fallout.ini"))
+            .expect("m")
+            .permissions()
+            .readonly());
+
+        // Clear readonly before tempdir drop
+        let _ = set_file_readonly(&ini_dir.join("Fallout.ini"), false);
     }
 }

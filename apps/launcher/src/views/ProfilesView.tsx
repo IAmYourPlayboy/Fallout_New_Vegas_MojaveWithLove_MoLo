@@ -6,7 +6,7 @@ import type {
   MoLoProfile,
   ProfilesState,
   UpdateProfileRequest,
-} from "../api/tauri";
+} from "../api";
 import { RU } from "../i18n/ru";
 
 export interface ProfilesViewProps {

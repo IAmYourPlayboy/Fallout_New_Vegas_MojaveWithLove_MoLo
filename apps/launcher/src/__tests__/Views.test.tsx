@@ -14,7 +14,7 @@ import type {
   ProfilesState,
   SocialProfileConfig,
   UpdateProfileRequest,
-} from "../api/tauri";
+} from "../api";
 
 const mockDiscover = vi.fn<() => Promise<GameInstallation[]>>();
 const mockGetBridge = vi.fn();
@@ -38,7 +38,7 @@ const mockSaveSocial = vi.fn<(p: SocialProfileConfig) => Promise<SocialProfileCo
 
 let capturedListeners: BridgeListeners | null = null;
 
-vi.mock("../api/tauri", () => ({
+vi.mock("../api", () => ({
   isTauriRuntime: () => false,
   discoverInstallations: () => mockDiscover(),
   getBridgeState: () => mockGetBridge(),
@@ -112,6 +112,9 @@ const baseIniResponse: IniReadResponse = {
   ini_dir: "C:\\Users\\Courier\\Documents\\My Games\\FalloutNV",
   fallout_ini_present: true,
   fallout_prefs_present: true,
+  fallout_ini_readonly: false,
+  fallout_prefs_readonly: false,
+  is_readonly: false,
   settings: {
     width: 1920,
     height: 1080,
@@ -359,13 +362,21 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
 
     const callsignInput = screen.getByLabelText(/Позывной/i);
     await user.clear(callsignInput);
+    // 25 Unicode scalar values must disable save button even with astral emoji
+    fireEvent.change(callsignInput, { target: { value: "🔥".repeat(25) } });
+    expect(screen.getByText("25/24")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Сохранить позывной/i })).toBeDisabled();
+
+    await user.clear(callsignInput);
     await user.type(callsignInput, "Рейнджер-6");
     await user.click(screen.getByRole("button", { name: /Сохранить позывной/i }));
 
-    expect(mockSaveSocial).toHaveBeenCalledWith({
-      callsign: "Рейнджер-6",
-      share_game_activity: true,
-    });
+    expect(mockSaveSocial).toHaveBeenCalledWith(
+      expect.objectContaining({
+        callsign: "Рейнджер-6",
+        share_game_activity: true,
+      }),
+    );
 
     // Open Global Chat Dock from TitleBar
     await user.click(screen.getByRole("button", { name: /Глобальный чат/i }));

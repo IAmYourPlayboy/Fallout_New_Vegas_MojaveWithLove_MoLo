@@ -1,7 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 
-import type { SocialProfileConfig } from "../api/tauri";
+import type { SocialProfileConfig } from "../api";
 import { RU } from "../i18n/ru";
+
+const MIN_CALLSIGN_SCALARS = 2;
+const MAX_CALLSIGN_SCALARS = 24;
 
 export interface CompanionsViewProps {
   profile: SocialProfileConfig;
@@ -34,9 +37,17 @@ export function CompanionsView({
     setShareActivity(profile.share_game_activity);
   }, [profile]);
 
+  const trimmedScalars = [...callsign.trim()].length;
+  const callsignValid =
+    trimmedScalars >= MIN_CALLSIGN_SCALARS && trimmedScalars <= MAX_CALLSIGN_SCALARS;
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!callsignValid) {
+      return;
+    }
     await onSaveProfile({
+      ...profile,
       callsign,
       share_game_activity: shareActivity,
     });
@@ -63,14 +74,25 @@ export function CompanionsView({
 
           <form className="list-stack" onSubmit={(e) => void handleSubmit(e)}>
             <div className="field">
-              <label htmlFor="companion-callsign" className="field-label">
-                {RU.companions.callsignLabel}
-              </label>
+              <div className="panel-header">
+                <label htmlFor="companion-callsign" className="field-label">
+                  {RU.companions.callsignLabel}
+                </label>
+                <span
+                  className="muted mono"
+                  style={
+                    trimmedScalars > MAX_CALLSIGN_SCALARS
+                      ? { color: "var(--err)" }
+                      : undefined
+                  }
+                >
+                  {trimmedScalars}/{MAX_CALLSIGN_SCALARS}
+                </span>
+              </div>
               <input
                 id="companion-callsign"
                 type="text"
                 className="input"
-                maxLength={24}
                 value={callsign}
                 disabled={loading || saving}
                 onChange={(e) => setCallsign(e.target.value)}
@@ -104,7 +126,7 @@ export function CompanionsView({
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={loading || saving || callsign.trim().length < 2}
+                disabled={loading || saving || !callsignValid}
               >
                 {RU.companions.saveProfileBtn}
               </button>

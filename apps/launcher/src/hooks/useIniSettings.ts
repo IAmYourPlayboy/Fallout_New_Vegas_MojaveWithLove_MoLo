@@ -6,7 +6,7 @@ import {
   saveGameIni,
   type GameIniSettings,
   type IniReadResponse,
-} from "../api/tauri";
+} from "../api";
 import { RU } from "../i18n/ru";
 
 export interface UseIniSettingsResult {

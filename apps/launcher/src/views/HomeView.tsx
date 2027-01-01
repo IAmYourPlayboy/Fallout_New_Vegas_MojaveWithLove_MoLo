@@ -2,7 +2,7 @@ import type {
   BridgeSnapshot,
   GameInstallation,
   MoLoProfile,
-} from "../api/tauri";
+} from "../api";
 import type { PingStats } from "../hooks/useMoLoBridge";
 import { RU, type NavTabId } from "../i18n/ru";
 

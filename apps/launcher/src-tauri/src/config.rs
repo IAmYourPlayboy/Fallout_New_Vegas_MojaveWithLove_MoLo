@@ -1,4 +1,6 @@
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -6,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::MoLoError;
 
 pub const DEFAULT_CALLSIGN: &str = "Курьер";
+pub const MAX_IGNORE_LIST_LEN: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocialProfileConfig {
@@ -13,6 +16,18 @@ pub struct SocialProfileConfig {
     pub callsign: String,
     #[serde(default = "default_true")]
     pub share_game_activity: bool,
+    #[serde(default)]
+    pub share_save_location: bool,
+    #[serde(default = "default_true")]
+    pub allow_invites: bool,
+    #[serde(default = "default_true")]
+    pub net_enabled: bool,
+    #[serde(default)]
+    pub server_url: Option<String>,
+    #[serde(default)]
+    pub fos_encoding: Option<String>,
+    #[serde(default)]
+    pub ignore_list: Vec<u64>,
 }
 
 fn default_callsign() -> String {
@@ -28,13 +43,21 @@ impl Default for SocialProfileConfig {
         Self {
             callsign: default_callsign(),
             share_game_activity: true,
+            share_save_location: false,
+            allow_invites: true,
+            net_enabled: true,
+            server_url: None,
+            fos_encoding: None,
+            ignore_list: Vec::new(),
         }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LauncherConfig {
+    #[serde(default)]
     pub selected_installation_id: Option<String>,
+    #[serde(default)]
     pub custom_paths: Vec<PathBuf>,
     #[serde(default)]
     pub social: SocialProfileConfig,
@@ -63,21 +86,65 @@ pub fn normalize_windows_path_key(path: &str) -> String {
 pub fn validate_social_profile(
     input: &SocialProfileConfig,
 ) -> Result<SocialProfileConfig, MoLoError> {
-    let trimmed = input.callsign.trim();
-    let char_count = trimmed.chars().count();
-    if !(2..=24).contains(&char_count) {
-        return Err(MoLoError::Validation(
-            "Позывной должен содержать от 2 до 24 символов.".to_string(),
-        ));
+    let callsign = molo_net_proto::sanitize::validate_callsign(&input.callsign).map_err(|_| {
+        MoLoError::Validation(
+            "Позывной должен содержать от 2 до 24 символов без ссылок, Bidi и управляющих символов."
+                .to_string(),
+        )
+    })?;
+
+    let server_url = match input.server_url.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(url) => {
+            if url.len() > 256 {
+                return Err(MoLoError::Validation(
+                    "Адрес сервера не может превышать 256 символов.".to_string(),
+                ));
+            }
+            if !(url.starts_with("wss://") || url.starts_with("https://")) {
+                return Err(MoLoError::Validation(
+                    "Адрес сервера должен начинаться с wss:// или https://.".to_string(),
+                ));
+            }
+            Some(url.trim_end_matches('/').to_string())
+        }
+    };
+
+    let fos_encoding = match input.fos_encoding.as_deref().map(str::trim) {
+        None | Some("") | Some("auto") | Some("AUTO") => None,
+        Some(enc) => {
+            let upper = enc.to_ascii_uppercase();
+            if matches!(upper.as_str(), "CP1251" | "CP1250" | "CP1252") {
+                Some(upper)
+            } else {
+                return Err(MoLoError::Validation(
+                    "Поддерживаются кодировки сохранений: Авто, CP1251, CP1250 или CP1252."
+                        .to_string(),
+                ));
+            }
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut ignore_list = Vec::with_capacity(input.ignore_list.len().min(MAX_IGNORE_LIST_LEN));
+    for &peer_id in &input.ignore_list {
+        if peer_id != 0 && seen.insert(peer_id) {
+            ignore_list.push(peer_id);
+            if ignore_list.len() >= MAX_IGNORE_LIST_LEN {
+                break;
+            }
+        }
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(MoLoError::Validation(
-            "Позывной не должен содержать управляющие символы.".to_string(),
-        ));
-    }
+
     Ok(SocialProfileConfig {
-        callsign: trimmed.to_string(),
+        callsign,
         share_game_activity: input.share_game_activity,
+        share_save_location: input.share_save_location,
+        allow_invites: input.allow_invites,
+        net_enabled: input.net_enabled,
+        server_url,
+        fos_encoding,
+        ignore_list,
     })
 }
 
@@ -106,13 +173,17 @@ pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), MoLoError> 
         .unwrap_or_else(|| "file".to_string());
     let tmp_path = path.with_file_name(format!("{file_name}.{unique}.tmp"));
 
-    if let Err(err) = fs::write(&tmp_path, content) {
+    let write_res: std::io::Result<()> = (|| {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err.into());
     }
 
-    // On Windows fs::rename fails if target exists in some environments; replace atomically via
-    // MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows, fallback to rename elsewhere.
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -215,16 +286,44 @@ mod tests {
 
         assert!(validate_social_profile(&SocialProfileConfig {
             callsign: " ".into(),
-            share_game_activity: true,
+            ..Default::default()
         })
         .is_err());
 
         let valid = validate_social_profile(&SocialProfileConfig {
             callsign: "  Мишута_NV  ".into(),
             share_game_activity: false,
+            ..Default::default()
         })
         .expect("valid social");
         assert_eq!(valid.callsign, "Мишута_NV");
         assert!(!valid.share_game_activity);
+    }
+
+    #[test]
+    fn phase0b_serde_default_and_proto_callsign_sanitization() {
+        let empty: LauncherConfig = serde_json::from_str("{}").expect("empty object must default");
+        assert_eq!(empty.social.callsign, "Курьер");
+        assert!(empty.custom_paths.is_empty());
+
+        let legacy: LauncherConfig = serde_json::from_str(
+            r#"{"selected_installation_id":null,"custom_paths":[],"social":{"callsign":"Курьер","share_game_activity":true}}"#,
+        )
+        .expect("legacy v0.2 config must parse");
+        assert!(!legacy.social.share_save_location);
+        assert!(legacy.social.allow_invites);
+        assert!(legacy.social.net_enabled);
+        assert!(legacy.social.server_url.is_none());
+
+        assert!(validate_social_profile(&SocialProfileConfig {
+            callsign: "https://spam.ru".into(),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_social_profile(&SocialProfileConfig {
+            callsign: "bad\u{202E}bidi".into(),
+            ..Default::default()
+        })
+        .is_err());
     }
 }

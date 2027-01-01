@@ -10,7 +10,7 @@ import type {
   PluginEntry,
   ProfilesState,
   SocialProfileConfig,
-} from "../api/tauri";
+} from "../api";
 
 const mockDiscover = vi.fn<() => Promise<GameInstallation[]>>();
 const mockGetBridge = vi.fn();
@@ -34,7 +34,7 @@ const mockSaveSocial = vi.fn();
 
 let capturedListeners: BridgeListeners | null = null;
 
-vi.mock("../api/tauri", () => ({
+vi.mock("../api", () => ({
   isTauriRuntime: () => false,
   discoverInstallations: () => mockDiscover(),
   getBridgeState: () => mockGetBridge(),
@@ -132,6 +132,9 @@ describe("MoLo Launcher UI", () => {
       ini_dir: "C:\\Users\\Test\\Documents\\My Games\\FalloutNV",
       fallout_ini_present: true,
       fallout_prefs_present: true,
+      fallout_ini_readonly: false,
+      fallout_prefs_readonly: false,
+      is_readonly: false,
       settings: {
         width: 1920,
         height: 1080,

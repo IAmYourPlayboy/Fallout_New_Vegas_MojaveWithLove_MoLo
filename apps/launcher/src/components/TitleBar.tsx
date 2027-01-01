@@ -3,7 +3,7 @@ import {
   minimizeWindow,
   toggleMaximizeWindow,
   type BridgeSnapshot,
-} from "../api/tauri";
+} from "../api";
 import { RU } from "../i18n/ru";
 
 export interface TitleBarProps {

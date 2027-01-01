@@ -1,4 +1,4 @@
-import type { BridgeConnectionState, Edition } from "../api/tauri";
+import type { BridgeConnectionState, Edition } from "../api";
 
 export type NavTabId =
   | "home"

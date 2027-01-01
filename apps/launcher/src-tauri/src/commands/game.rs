@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,28 +8,21 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::config::{
-    default_data_dir, load_config, normalize_windows_path_key, save_config,
-    validate_social_profile, SocialProfileConfig,
-};
+use crate::config::{load_config, normalize_windows_path_key, save_config};
 use crate::discovery::plugins::default_plugins_txt_path;
 use crate::discovery::{
     discover_all, inspect_installation, list_plugins_for_dir, GameInstallation, PluginEntry,
 };
-use crate::ini::{
-    default_ini_dir, list_ini_backups_in_dir, read_game_ini_in_dir, restore_ini_backup_in_dir,
-    save_game_ini_in_dir, GameIniSettings, IniBackupInfo, IniReadResponse,
-};
-use crate::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent, PipeSessionHandle};
+use crate::ipc::pipe_server::spawn_named_pipe_server;
+use crate::ipc::pipe_server::PipeServerEvent;
 use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
 use crate::launcher::bootstrap::{
     now_unix_ms, remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper,
     select_launch_mode, wait_for_process_exit, write_session_handshake, BridgeConnectionState,
     BridgeSnapshot, LaunchGuard, LaunchResult, PingResult, SessionHandshakeFile,
 };
-use crate::profiles::{
-    self, CreateProfileRequest, MoLoProfile, ProfilesState, UpdateProfileRequest,
-};
+use crate::profiles;
+use crate::state::AppState;
 
 const MAX_STORED_LOGS: usize = 500;
 
@@ -53,37 +47,17 @@ struct PongEvent {
     core_uptime_ms: u64,
 }
 
-pub struct AppState {
-    pub data_dir: PathBuf,
-    pub guard: Arc<Mutex<LaunchGuard>>,
-    pub snapshot: Arc<Mutex<BridgeSnapshot>>,
-    pub active_pipe: Arc<Mutex<Option<Arc<PipeSessionHandle>>>>,
-    pub installations_cache: Arc<Mutex<Vec<GameInstallation>>>,
-}
-
-impl AppState {
-    pub fn new() -> Self {
-        Self {
-            data_dir: default_data_dir(),
-            guard: Arc::new(Mutex::new(LaunchGuard::new())),
-            snapshot: Arc::new(Mutex::new(BridgeSnapshot::default())),
-            active_pipe: Arc::new(Mutex::new(None)),
-            installations_cache: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[tauri::command]
 pub async fn discover_installations(
     state: State<'_, AppState>,
 ) -> Result<Vec<GameInstallation>, String> {
-    let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+    let cfg = {
+        let _lock = state
+            .config_mu
+            .lock()
+            .map_err(|_| "Внутренняя блокировка конфигурации повреждена".to_string())?;
+        load_config(&state.data_dir).map_err(|e| e.to_string())?
+    };
     let found = discover_all(&cfg.custom_paths);
     let mut cache = state.installations_cache.lock().await;
     *cache = found.clone();
@@ -98,17 +72,24 @@ pub async fn add_custom_installation(
     let normalized_display = path.trim().trim_end_matches(['\\', '/']).to_string();
     let pb = PathBuf::from(&normalized_display);
     let mut inst = inspect_installation(&pb, None).map_err(|e| e.to_string())?;
-    let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    let target_key = normalize_windows_path_key(&normalized_display);
-    if !cfg
-        .custom_paths
-        .iter()
-        .any(|p| normalize_windows_path_key(&p.to_string_lossy()) == target_key)
-    {
-        cfg.custom_paths.push(pb);
-        save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
-    }
-    let refreshed = discover_all(&cfg.custom_paths);
+    let custom_paths = {
+        let _lock = state
+            .config_mu
+            .lock()
+            .map_err(|_| "Внутренняя блокировка конфигурации повреждена".to_string())?;
+        let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+        let target_key = normalize_windows_path_key(&normalized_display);
+        if !cfg
+            .custom_paths
+            .iter()
+            .any(|p| normalize_windows_path_key(&p.to_string_lossy()) == target_key)
+        {
+            cfg.custom_paths.push(pb);
+            save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
+        }
+        cfg.custom_paths
+    };
+    let refreshed = discover_all(&custom_paths);
     if let Some(found) = refreshed.iter().find(|i| i.id == inst.id) {
         inst = found.clone();
     }
@@ -121,69 +102,21 @@ pub async fn remove_custom_installation(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    let target_key = normalize_windows_path_key(&path);
-    cfg.custom_paths
-        .retain(|p| normalize_windows_path_key(&p.to_string_lossy()) != target_key);
-    save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
-    let refreshed = discover_all(&cfg.custom_paths);
+    let custom_paths = {
+        let _lock = state
+            .config_mu
+            .lock()
+            .map_err(|_| "Внутренняя блокировка конфигурации повреждена".to_string())?;
+        let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+        let target_key = normalize_windows_path_key(&path);
+        cfg.custom_paths
+            .retain(|p| normalize_windows_path_key(&p.to_string_lossy()) != target_key);
+        save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
+        cfg.custom_paths
+    };
+    let refreshed = discover_all(&custom_paths);
     *state.installations_cache.lock().await = refreshed;
     Ok(())
-}
-
-#[tauri::command]
-pub fn get_social_profile(state: State<'_, AppState>) -> Result<SocialProfileConfig, String> {
-    let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    Ok(cfg.social)
-}
-
-#[tauri::command]
-pub fn save_social_profile(
-    profile: SocialProfileConfig,
-    state: State<'_, AppState>,
-) -> Result<SocialProfileConfig, String> {
-    let validated = validate_social_profile(&profile).map_err(|e| e.to_string())?;
-    let mut cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
-    cfg.social = validated.clone();
-    save_config(&state.data_dir, &cfg).map_err(|e| e.to_string())?;
-    Ok(validated)
-}
-
-#[tauri::command]
-pub fn list_profiles(state: State<'_, AppState>) -> Result<ProfilesState, String> {
-    profiles::load_or_seed_profiles(&state.data_dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn create_profile(
-    req: CreateProfileRequest,
-    state: State<'_, AppState>,
-) -> Result<MoLoProfile, String> {
-    profiles::create_profile(&state.data_dir, req).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn update_profile(
-    req: UpdateProfileRequest,
-    state: State<'_, AppState>,
-) -> Result<MoLoProfile, String> {
-    profiles::update_profile(&state.data_dir, req).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn delete_profile(
-    profile_id: String,
-    state: State<'_, AppState>,
-) -> Result<ProfilesState, String> {
-    profiles::delete_profile(&state.data_dir, &profile_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn set_active_profile(
-    profile_id: String,
-    state: State<'_, AppState>,
-) -> Result<ProfilesState, String> {
-    profiles::set_active_profile(&state.data_dir, &profile_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -196,9 +129,11 @@ async fn fail_launch(
     app: &AppHandle,
     guard: &Arc<Mutex<LaunchGuard>>,
     snapshot: &Arc<Mutex<BridgeSnapshot>>,
+    in_game: &Arc<AtomicBool>,
     pid: Option<u32>,
     message: String,
 ) {
+    in_game.store(false, Ordering::Release);
     {
         let mut snap = snapshot.lock().await;
         snap.state = BridgeConnectionState::Error;
@@ -230,7 +165,13 @@ pub async fn launch_game(
     let inst = match inst {
         Some(found) => found,
         None => {
-            let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+            let cfg = {
+                let _lock = state
+                    .config_mu
+                    .lock()
+                    .map_err(|_| "Внутренняя блокировка конфигурации повреждена".to_string())?;
+                load_config(&state.data_dir).map_err(|e| e.to_string())?
+            };
             let installations = discover_all(&cfg.custom_paths);
             *state.installations_cache.lock().await = installations.clone();
             installations
@@ -255,12 +196,21 @@ pub async fn launch_game(
         let mut guard = state.guard.lock().await;
         guard.try_begin_launch().map_err(|e| e.to_string())?;
     }
+    state.in_game.store(true, Ordering::Release);
 
     let resource_dir = app.path().resource_dir().ok();
     let (bootstrapper, core_dll) = match resolve_runtime_binaries(resource_dir.as_deref()) {
         Ok(pair) => pair,
         Err(err) => {
-            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+            fail_launch(
+                &app,
+                &state.guard,
+                &state.snapshot,
+                &state.in_game,
+                None,
+                err.to_string(),
+            )
+            .await;
             return Err(err.to_string());
         }
     };
@@ -291,7 +241,15 @@ pub async fn launch_game(
     let profiles_state = match profiles::load_or_seed_profiles(&state.data_dir) {
         Ok(st) => st,
         Err(err) => {
-            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+            fail_launch(
+                &app,
+                &state.guard,
+                &state.snapshot,
+                &state.in_game,
+                None,
+                err.to_string(),
+            )
+            .await;
             return Err(err.to_string());
         }
     };
@@ -311,7 +269,15 @@ pub async fn launch_game(
         Some(prof) => match profiles::write_profile_runtime_config(&state.data_dir, prof) {
             Ok(p) => Some(p),
             Err(err) => {
-                fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+                fail_launch(
+                    &app,
+                    &state.guard,
+                    &state.snapshot,
+                    &state.in_game,
+                    None,
+                    err.to_string(),
+                )
+                .await;
                 return Err(err.to_string());
             }
         },
@@ -329,7 +295,15 @@ pub async fn launch_game(
             .map(|p| p.to_string_lossy().to_string()),
     };
     if let Err(err) = write_session_handshake(&state.data_dir, &handshake) {
-        fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+        fail_launch(
+            &app,
+            &state.guard,
+            &state.snapshot,
+            &state.in_game,
+            None,
+            err.to_string(),
+        )
+        .await;
         return Err(err.to_string());
     }
 
@@ -338,7 +312,15 @@ pub async fn launch_game(
         Ok(h) => Arc::new(h),
         Err(err) => {
             remove_session_handshake_for(&state.data_dir, &session_id);
-            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+            fail_launch(
+                &app,
+                &state.guard,
+                &state.snapshot,
+                &state.in_game,
+                None,
+                err.to_string(),
+            )
+            .await;
             return Err(err.to_string());
         }
     };
@@ -359,7 +341,15 @@ pub async fn launch_game(
         Err(err) => {
             pipe_handle.shutdown();
             remove_session_handshake_for(&state.data_dir, &session_id);
-            fail_launch(&app, &state.guard, &state.snapshot, None, err.to_string()).await;
+            fail_launch(
+                &app,
+                &state.guard,
+                &state.snapshot,
+                &state.in_game,
+                None,
+                err.to_string(),
+            )
+            .await;
             return Err(err.to_string());
         }
     };
@@ -377,6 +367,7 @@ pub async fn launch_game(
     let guard_arc = Arc::clone(&state.guard);
     let snap_arc = Arc::clone(&state.snapshot);
     let pipe_arc = Arc::clone(&state.active_pipe);
+    let in_game_arc = Arc::clone(&state.in_game);
     let pipe_handle_bg = Arc::clone(&pipe_handle);
     let session_id_bg = session_id.clone();
     let data_dir = state.data_dir.clone();
@@ -427,6 +418,7 @@ pub async fn launch_game(
                         got_hello = true;
                         remove_session_handshake_for(&data_dir, &session_id_bg);
                         guard_arc.lock().await.mark_connected();
+                        in_game_arc.store(true, Ordering::Release);
                         {
                             let mut snap = snap_arc.lock().await;
                             snap.state = BridgeConnectionState::Connected;
@@ -489,7 +481,7 @@ pub async fn launch_game(
             }
         };
 
-        // Clean up session-scoped handshake & pipe handle BEFORE releasing LaunchGuard
+        in_game_arc.store(false, Ordering::Release);
         remove_session_handshake_for(&data_dir, &session_id_bg);
         {
             let mut active = pipe_arc.lock().await;
@@ -573,35 +565,6 @@ pub async fn ping_engine(app: AppHandle, state: State<'_, AppState>) -> Result<P
 }
 
 #[tauri::command]
-pub fn read_game_ini(state: State<'_, AppState>) -> Result<IniReadResponse, String> {
-    let ini_dir = default_ini_dir().map_err(|e| e.to_string())?;
-    read_game_ini_in_dir(&ini_dir, &state.data_dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn save_game_ini(
-    settings: GameIniSettings,
-    state: State<'_, AppState>,
-) -> Result<IniReadResponse, String> {
-    let ini_dir = default_ini_dir().map_err(|e| e.to_string())?;
-    save_game_ini_in_dir(&ini_dir, &state.data_dir, &settings).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn list_ini_backups(state: State<'_, AppState>) -> Result<Vec<IniBackupInfo>, String> {
-    list_ini_backups_in_dir(&state.data_dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn restore_ini_backup(
-    backup_id: String,
-    state: State<'_, AppState>,
-) -> Result<IniReadResponse, String> {
-    let ini_dir = default_ini_dir().map_err(|e| e.to_string())?;
-    restore_ini_backup_in_dir(&ini_dir, &state.data_dir, &backup_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 pub async fn list_installation_plugins(
     installation_id: String,
     state: State<'_, AppState>,
@@ -613,7 +576,13 @@ pub async fn list_installation_plugins(
     let inst = match inst {
         Some(found) => found,
         None => {
-            let cfg = load_config(&state.data_dir).map_err(|e| e.to_string())?;
+            let cfg = {
+                let _lock = state
+                    .config_mu
+                    .lock()
+                    .map_err(|_| "Внутренняя блокировка конфигурации повреждена".to_string())?;
+                load_config(&state.data_dir).map_err(|e| e.to_string())?
+            };
             let all = discover_all(&cfg.custom_paths);
             *state.installations_cache.lock().await = all.clone();
             all.into_iter()

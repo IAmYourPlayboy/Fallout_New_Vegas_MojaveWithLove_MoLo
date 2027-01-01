@@ -6,7 +6,7 @@ import {
   type BridgeSnapshot,
   type GameInstallation,
   type SocialProfileConfig,
-} from "../api/tauri";
+} from "../api";
 import { RU } from "../i18n/ru";
 
 export const MAX_CHAT_MESSAGE_LENGTH = 280;

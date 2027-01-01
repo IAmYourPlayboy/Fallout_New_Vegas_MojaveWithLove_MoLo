@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import type { BridgeSnapshot, GameInstallation } from "../api/tauri";
+import type { BridgeSnapshot, GameInstallation } from "../api";
 import type { PingStats } from "../hooks/useMoLoBridge";
 import { RU } from "../i18n/ru";
 

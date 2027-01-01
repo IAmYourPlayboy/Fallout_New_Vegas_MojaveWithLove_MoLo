@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -35,7 +35,7 @@ pub fn default_plugins_txt_path() -> Option<PathBuf> {
         .map(|local| PathBuf::from(local).join("FalloutNV").join("plugins.txt"))
 }
 
-fn parse_plugins_txt(path: &Path) -> HashMap<String, usize> {
+fn parse_plugins_txt(path: &Path, existing_files: &HashSet<String>) -> HashMap<String, usize> {
     let mut active = HashMap::new();
     let Ok(bytes) = fs::read(path) else {
         return active;
@@ -49,15 +49,18 @@ fn parse_plugins_txt(path: &Path) -> HashMap<String, usize> {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if !names.contains(&lower) {
+        // Count ONLY files physically present in Data\ so phantom DLC lines don't skew load order
+        if existing_files.contains(&lower) && !names.contains(&lower) {
             names.push(lower);
         }
     }
     // Reserve index 0 for FalloutNV.esm even if omitted from plugins.txt
     let start_idx = if names.iter().any(|n| n == "falloutnv.esm") {
         0usize
-    } else {
+    } else if existing_files.contains("falloutnv.esm") {
         1usize
+    } else {
+        0usize
     };
     for (idx, lower) in (start_idx..).zip(names) {
         active.insert(lower, idx);
@@ -74,9 +77,9 @@ pub fn list_plugins_for_dir(
         return Ok(Vec::new());
     }
 
-    let active_map = plugins_txt_path.map(parse_plugins_txt).unwrap_or_default();
+    let mut raw_files: Vec<(String, String, u64, bool)> = Vec::new();
+    let mut existing_set = HashSet::new();
 
-    let mut entries = Vec::new();
     for entry in fs::read_dir(&data_dir)?.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -98,6 +101,16 @@ pub fn list_plugins_for_dir(
         let lower = filename.to_ascii_lowercase();
         let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
         let is_master = ext == "esm";
+        existing_set.insert(lower.clone());
+        raw_files.push((filename.to_string(), lower, size_bytes, is_master));
+    }
+
+    let active_map = plugins_txt_path
+        .map(|p| parse_plugins_txt(p, &existing_set))
+        .unwrap_or_default();
+
+    let mut entries = Vec::with_capacity(raw_files.len());
+    for (filename, lower, size_bytes, is_master) in raw_files {
         let is_pcr_lang = lower == "falloutnv_lang.esp";
         let dlc_tag = KNOWN_DLC_TAGS
             .iter()
@@ -116,7 +129,7 @@ pub fn list_plugins_for_dir(
         };
 
         entries.push(PluginEntry {
-            filename: filename.to_string(),
+            filename,
             size_bytes,
             is_master,
             is_active,
@@ -213,6 +226,36 @@ mod tests {
         .expect("ptxt");
 
         let entries = list_plugins_for_dir(tmp.path(), Some(&ptxt)).expect("list ok");
+        let base = entries
+            .iter()
+            .find(|e| e.filename == "FalloutNV.esm")
+            .expect("base");
+        let lang = entries
+            .iter()
+            .find(|e| e.filename == "FalloutNV_lang.esp")
+            .expect("lang");
+        assert_eq!(base.load_order_index, Some(0));
+        assert_eq!(lang.load_order_index, Some(1));
+    }
+
+    #[test]
+    fn ignores_phantom_dlcs_in_plugins_txt_when_computing_load_order_index() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("Data");
+        fs::create_dir_all(&data).expect("mkdir");
+        fs::write(data.join("FalloutNV.esm"), b"base").expect("base");
+        fs::write(data.join("FalloutNV_lang.esp"), b"lang").expect("lang");
+
+        let ptxt = tmp.path().join("plugins.txt");
+        let mut content = String::from("FalloutNV.esm\r\n");
+        for i in 0..18 {
+            content.push_str(&format!("PhantomDLC_{i}.esm\r\n"));
+        }
+        content.push_str("FalloutNV_lang.esp\r\n");
+        fs::write(&ptxt, content).expect("ptxt");
+
+        let entries = list_plugins_for_dir(tmp.path(), Some(&ptxt)).expect("list ok");
+        assert_eq!(entries.len(), 2);
         let base = entries
             .iter()
             .find(|e| e.filename == "FalloutNV.esm")

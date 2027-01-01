@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { listInstallationPlugins, type PluginEntry } from "../api/tauri";
+import { listInstallationPlugins, type PluginEntry } from "../api";
 
 export interface UsePluginsResult {
   plugins: PluginEntry[];

@@ -2,7 +2,9 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import App from "./App";
-import "./styles/theme.css";
+import "./styles/tokens.css";
+import "./styles/layout.css";
+import "./styles/social.css";
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

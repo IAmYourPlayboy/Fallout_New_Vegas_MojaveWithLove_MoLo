@@ -1,4 +1,4 @@
-import type { BridgeSnapshot } from "../api/tauri";
+import type { BridgeSnapshot } from "../api";
 import { RU, type NavTabId } from "../i18n/ru";
 
 export interface SidebarProps {

@@ -10,7 +10,7 @@ import {
   type MoLoProfile,
   type ProfilesState,
   type UpdateProfileRequest,
-} from "../api/tauri";
+} from "../api";
 
 export interface UseProfilesResult {
   state: ProfilesState;

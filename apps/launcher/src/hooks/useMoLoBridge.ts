@@ -12,7 +12,7 @@ import {
   subscribeBridgeEvents,
   type BridgeSnapshot,
   type GameInstallation,
-} from "../api/tauri";
+} from "../api";
 import { RU } from "../i18n/ru";
 
 export interface PingStats {

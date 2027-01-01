@@ -1,0 +1,84 @@
+:root {
+  /* Core dark surfaces — clean, understated, human-crafted desktop palette */
+  --bg-app: #111214;
+  --bg-titlebar: #0e0f11;
+  --bg-sidebar: #14161a;
+  --bg-surface: #181a1f;
+  --bg-elevated: #1e2127;
+  --bg-hover: #252931;
+  --bg-input: #121418;
+
+  /* Hairline borders */
+  --border-subtle: #262a32;
+  --border-strong: #363c48;
+
+  /* Typography */
+  --text-primary: #eceef2;
+  --text-secondary: #a1a8b6;
+  --text-muted: #6f7685;
+
+  /* Mojave amber accent — restrained, zero neon gradients */
+  --accent: #e09f3e;
+  --accent-hover: #ebb055;
+  --accent-ink: #141008;
+  --accent-soft: rgba(224, 159, 62, 0.12);
+  --accent-border: rgba(224, 159, 62, 0.35);
+
+  /* Semantic statuses */
+  --ok: #3fb97c;
+  --ok-soft: rgba(63, 185, 124, 0.12);
+  --warn: #e0a546;
+  --warn-soft: rgba(224, 165, 70, 0.12);
+  --err: #e0615c;
+  --err-soft: rgba(224, 97, 92, 0.12);
+  --info: #68a4e8;
+  --info-soft: rgba(104, 164, 232, 0.12);
+
+  /* Geometry & fonts */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+  --titlebar-height: 38px;
+  --sidebar-width: 224px;
+  --chat-dock-width: 310px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2b303a;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3d4452;
+}
