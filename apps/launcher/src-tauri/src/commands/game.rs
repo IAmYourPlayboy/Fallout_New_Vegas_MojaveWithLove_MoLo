@@ -10,13 +10,15 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::Mutex;
 
 use crate::bridges::activity_source::IpcBridgeActivitySource;
+use crate::bridges::vfs_manifest::{compile_vfs_manifest, CompileVfsManifestParams};
 use crate::config::{load_config, normalize_windows_path_key, save_config};
 use crate::discovery::plugins::default_plugins_txt_path;
 use crate::discovery::{
     discover_all, inspect_installation, list_plugins_for_dir, Edition, GameInstallation,
     PluginEntry,
 };
-use crate::fos::FosActivitySource;
+use crate::fos::{default_saves_dir, FosActivitySource};
+use crate::ini::default_ini_dir;
 use crate::ipc::pipe_server::{
     spawn_named_pipe_server, PipeClientPolicy, PipeEventReceivers, PipeServerEvent,
 };
@@ -343,6 +345,44 @@ pub async fn launch_game(
         None => None,
     };
 
+    let active_profile_id = selected_profile
+        .as_ref()
+        .map(|p| p.id.as_str())
+        .unwrap_or("default");
+    let game_data_dir = PathBuf::from(&inst.install_path).join("Data");
+    let docs_ini_dir = default_ini_dir().ok();
+    let plugins_txt_path = default_plugins_txt_path();
+    let saves_dir = default_saves_dir();
+    let vfs_manifest_path = match compile_vfs_manifest(&CompileVfsManifestParams {
+        data_dir: &state.data_dir,
+        profile_id: active_profile_id,
+        session_id: &session_id,
+        game_data_dir: &game_data_dir,
+        docs_ini_dir: docs_ini_dir.as_deref(),
+        plugins_txt_path: plugins_txt_path.as_deref(),
+        saves_dir: saves_dir.as_deref(),
+        xnvse_shim_path: None,
+        extra_layers: &[],
+        native_plugins: &[],
+        extra_ini_overrides: &[],
+    }) {
+        Ok(p) => Some(p.to_string_lossy().to_string()),
+        Err(err) => {
+            fail_launch(
+                ui_gate_opt.as_ref(),
+                &state.guard,
+                &state.snapshot,
+                &state.fos_source,
+                &state.bridge_activity,
+                net_opt.as_ref(),
+                None,
+                err.to_string(),
+            )
+            .await;
+            return Err(err.to_string());
+        }
+    };
+
     let handshake = SessionHandshakeFile::new_direct(
         session_id.clone(),
         pipe_name.clone(),
@@ -352,7 +392,7 @@ pub async fn launch_game(
         runtime_config_path
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
-        None,
+        vfs_manifest_path,
     );
     if let Err(err) = write_session_handshake(&state.data_dir, &handshake) {
         fail_launch(

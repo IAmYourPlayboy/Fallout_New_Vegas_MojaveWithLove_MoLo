@@ -27,6 +27,8 @@
 #include "molo/phase1_shared.hpp"
 #include "molo/pipe_client.hpp"
 #include "molo/session_handshake.hpp"
+#include "molo/vfs_hooks.hpp"
+#include "molo/vfs_manifest.hpp"
 #include "molo/win32_raii.hpp"
 
 namespace molo {
@@ -366,8 +368,48 @@ void CoreRuntime::Run() {
         }
     }
 
+    // Phase 1 VFS Arming (STRICTLY ONLY in RunDirect before ResumeThread; NEVER in relaunch_attach/steam_attach!)
+    std::string vfs_mode_str = "disabled";
+    std::string vfs_warning;
+    Phase1Status phase1_status = Phase1Status::Ok;
+    uint32_t vfs_rules_count = 0;
+
+    if (use_direct_handles) {
+        if (active_hs.has_value() && !active_hs->vfs_manifest_path.empty()) {
+            auto manifest_res = vfs::LoadVfsManifestFile(Utf8ToWide(active_hs->vfs_manifest_path));
+            if (manifest_res.Ok()) {
+                if (vfs::InstallAndArmNtHooks(*manifest_res.value)) {
+                    vfs_mode_str = "active";
+                    vfs_rules_count = vfs::GetVfsStatusSnapshot().rules_count;
+                    phase1_status = Phase1Status::Ok;
+                } else {
+                    vfs_mode_str = "unavailable";
+                    vfs_warning = "Failed to install/arm Phase 1 ntdll-VFS hooks";
+                    phase1_status = Phase1Status::VfsUnavailable;
+                }
+            } else {
+                vfs_mode_str = "unavailable";
+                vfs_warning = "Failed to load VFS manifest: " + manifest_res.error;
+                phase1_status = Phase1Status::VfsUnavailable;
+            }
+        }
+    } else if (active_hs.has_value() &&
+               (active_hs->launch_mode == "relaunch_attach" ||
+                active_hs->launch_mode == "steam_attach")) {
+        vfs_mode_str = "late_attached_no_early_vfs";
+    }
+
     // Signal Phase 1 completion BEFORE heavy Phase 2 work (SHA-256, PatternScanner, module attach)
     // Keep SharedMemoryLayout mapped for the lifetime of CoreRuntime so CrashMailbox stays live!
+    const uint32_t phase1_duration_ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - phase1_start)
+            .count());
+    const std::string launch_path_str =
+        active_hs.has_value() && !active_hs->launch_mode.empty()
+            ? active_hs->launch_mode
+            : (use_direct_handles ? "direct" : "standalone");
+
     SharedMemoryLayout* active_shm_layout = nullptr;
     UniqueHandle named_crash_req;
     UniqueHandle named_crash_done;
@@ -376,14 +418,10 @@ void CoreRuntime::Run() {
         active_shm_layout = static_cast<SharedMemoryLayout*>(
             ::MapViewOfFile(init_handles.shared_mem, FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemBytes));
         if (active_shm_layout != nullptr) {
-            const auto dur_ms = static_cast<uint32_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - phase1_start)
-                    .count());
             active_shm_layout->phase1.struct_size = sizeof(Phase1State);
-            active_shm_layout->phase1.phase1_duration_ms = dur_ms;
-            active_shm_layout->phase1.vfs_rules_count = 0;
-            active_shm_layout->phase1.status = static_cast<uint32_t>(Phase1Status::Ok);
+            active_shm_layout->phase1.phase1_duration_ms = phase1_duration_ms;
+            active_shm_layout->phase1.vfs_rules_count = vfs_rules_count;
+            active_shm_layout->phase1.status = static_cast<uint32_t>(phase1_status);
 
             CrashMailboxBinding binding{};
             binding.mailbox = &active_shm_layout->mailbox;
@@ -481,6 +519,9 @@ void CoreRuntime::Run() {
     if (!handshake_warning.empty()) {
         logger.Log("warn", "MoLo.Core", handshake_warning);
     }
+    if (!vfs_warning.empty()) {
+        logger.Log("warn", "MoLo.Core", vfs_warning);
+    }
     if (!config_warning.empty()) {
         logger.Log("warn", "MoLo.Core", config_warning);
     }
@@ -573,12 +614,123 @@ void CoreRuntime::Run() {
              }},
         };
         ipc_client.SendJson(ipc::SafeDumpJson(hello));
-        logger.Log("info", "MoLo.Core", "Sent CoreHello over IPC bridge");
+
+        const nlohmann::json caps_json = {
+            {"vfs_active", vfs_mode_str == "active"},
+            {"phase2_ready", true},
+            {"xnvse_installed", host.xnvse_active},
+            {"xnvse_active", host.xnvse_active},
+            {"main_loop_tick", false},
+            {"d3d9_hooked", false},
+            {"save_watcher_active", vfs_mode_str == "active"},
+        };
+        const nlohmann::json hello_v2 = {
+            {"v", 2},
+            {"kind", "event"},
+            {"type", "core.hello"},
+            {"id", 1},
+            {"ok", true},
+            {"error", nullptr},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload",
+             {
+                 {"pid", host.pid},
+                 {"core_version", host.core_version},
+                 {"edition", host.edition},
+                 {"exe_sha256", host.exe_sha256},
+                 {"is_laa_4gb", host.is_laa_4gb},
+                 {"vfs_mode", vfs_mode_str},
+                 {"launch_path", launch_path_str},
+                 {"phase1_duration_ms", phase1_duration_ms},
+                 {"vfs_rules_count", vfs_rules_count},
+                 {"capabilities", caps_json},
+                 {"modules", mods},
+             }},
+        };
+        ipc_client.SendJsonWithPriority(ipc::OutPriority::Ctrl, ipc::SafeDumpJson(hello_v2));
+
+        const nlohmann::json caps_changed = {
+            {"v", 2},
+            {"kind", "event"},
+            {"type", "core.capabilities_changed"},
+            {"id", 2},
+            {"ok", true},
+            {"error", nullptr},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload",
+             {
+                 {"capabilities", caps_json},
+                 {"reason", "phase2_ready"},
+             }},
+        };
+        ipc_client.SendJsonWithPriority(ipc::OutPriority::Ctrl, ipc::SafeDumpJson(caps_changed));
+        logger.Log("info", "MoLo.Core", "Sent CoreHello (v1+v2) and phase2_ready over IPC bridge");
     }
 
+    auto emit_vfs_and_saves = [&](uint64_t seq_id) {
+        if (!ipc_client.IsConnected()) {
+            return;
+        }
+        const auto vfs_snap = vfs::GetVfsStatusSnapshot();
+        nlohmann::json recent = nlohmann::json::array();
+        for (const auto& ev : vfs_snap.recent_events) {
+            recent.push_back({
+                {"ts_ms", ev.ts_ms},
+                {"op", ev.op},
+                {"path", ev.path},
+                {"target", ev.target},
+            });
+        }
+        const nlohmann::json vfs_ev = {
+            {"v", 2},
+            {"kind", "event"},
+            {"type", "vfs.status"},
+            {"id", seq_id},
+            {"ok", true},
+            {"error", nullptr},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload",
+             {
+                 {"vfs_mode", vfs_mode_str},
+                 {"vfs_hits", vfs_snap.vfs_hits},
+                 {"vfs_cow_count", vfs_snap.vfs_cow_count},
+                 {"vfs_whiteouts", vfs_snap.vfs_whiteouts},
+                 {"vfs_passthrough_count", vfs_snap.vfs_passthrough_count},
+                 {"recent_events", recent},
+             }},
+        };
+        ipc_client.SendJsonWithPriority(ipc::OutPriority::Log, ipc::SafeDumpJson(vfs_ev));
+
+        for (const auto& sev : vfs::DrainPendingSaveEvents()) {
+            const nlohmann::json save_msg = {
+                {"v", 2},
+                {"kind", "event"},
+                {"type", "save.event"},
+                {"id", seq_id},
+                {"ok", true},
+                {"error", nullptr},
+                {"ts_ms", CurrentUnixMs()},
+                {"payload",
+                 {
+                     {"event_kind", sev.event_kind},
+                     {"path_utf8", sev.path_utf8},
+                     {"source", sev.source},
+                 }},
+            };
+            ipc_client.SendJsonWithPriority(ipc::OutPriority::Ctrl, ipc::SafeDumpJson(save_msg));
+        }
+    };
+
+    uint64_t vfs_tick_seq = 1;
+    emit_vfs_and_saves(vfs_tick_seq++);
+
     HANDLE shutdown_ev = g_shutdown_event.load(std::memory_order_acquire);
-    if (shutdown_ev != nullptr && !g_shutdown_requested.load(std::memory_order_acquire)) {
-        ::WaitForSingleObject(shutdown_ev, INFINITE);
+    while (shutdown_ev != nullptr && !g_shutdown_requested.load(std::memory_order_acquire)) {
+        const DWORD wait_rc = ::WaitForSingleObject(shutdown_ev, 1000);
+        if (wait_rc == WAIT_OBJECT_0 || g_shutdown_requested.load(std::memory_order_acquire)) {
+            break;
+        }
+        emit_vfs_and_saves(vfs_tick_seq++);
     }
 
     module_host.DetachAll();

@@ -604,9 +604,7 @@ pub async fn wait_for_process_exit(_pid: u32) -> Option<u32> {
     std::future::pending().await
 }
 
-pub fn resolve_runtime_binaries(
-    resource_dir: Option<&Path>,
-) -> Result<(PathBuf, PathBuf), MoLoError> {
+fn runtime_candidate_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut candidate_dirs = Vec::new();
     if let Some(res) = resource_dir {
         candidate_dirs.push(res.join("runtime"));
@@ -618,7 +616,7 @@ pub fn resolve_runtime_binaries(
             candidate_dirs.push(dir.join("resources").join("runtime"));
         }
     }
-    // Dev monorepo fallback relative to cwd or CARGO_MANIFEST_DIR
+    // Dev monorepo build output MUST take precedence over potentially stale staged resources/runtime
     if let Ok(cwd) = std::env::current_dir() {
         candidate_dirs.push(cwd.join("core").join("build").join("Release"));
         candidate_dirs.push(
@@ -628,9 +626,16 @@ pub fn resolve_runtime_binaries(
                 .join("build")
                 .join("Release"),
         );
+        candidate_dirs.push(
+            cwd.join("..")
+                .join("..")
+                .join("..")
+                .join("core")
+                .join("build")
+                .join("Release"),
+        );
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidate_dirs.push(manifest_dir.join("resources").join("runtime"));
     candidate_dirs.push(
         manifest_dir
             .join("..")
@@ -640,8 +645,14 @@ pub fn resolve_runtime_binaries(
             .join("build")
             .join("Release"),
     );
+    candidate_dirs.push(manifest_dir.join("resources").join("runtime"));
+    candidate_dirs
+}
 
-    for dir in candidate_dirs {
+pub fn resolve_runtime_binaries(
+    resource_dir: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), MoLoError> {
+    for dir in runtime_candidate_dirs(resource_dir) {
         let bootstrapper = dir.join("molo-bootstrap-x86.exe");
         let core_dll = dir.join("MoLo.Core.dll");
         if bootstrapper.is_file() && core_dll.is_file() {
@@ -652,6 +663,16 @@ pub fn resolve_runtime_binaries(
     Err(MoLoError::BootstrapFailed(
         "molo-bootstrap-x86.exe and MoLo.Core.dll not found. Build core/ first.".to_string(),
     ))
+}
+
+pub fn resolve_xnvse_shim_binary(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    for dir in runtime_candidate_dirs(resource_dir) {
+        let shim = dir.join("molo_xnvse_shim.dll");
+        if shim.is_file() {
+            return Some(shim);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

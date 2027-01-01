@@ -9,6 +9,7 @@
 #include <atomic>
 
 #include "molo/core_runtime.hpp"
+#include "molo/vfs_hooks.hpp"
 
 namespace {
 
@@ -39,6 +40,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
         ::DisableThreadLibraryCalls(hinst);
         SpawnWorkerOnce();
     } else if (reason == DLL_PROCESS_DETACH) {
+        molo::vfs::DisarmNtHooksFast();
         molo::CoreRuntime::Instance().RequestShutdown();
     }
     return TRUE;
