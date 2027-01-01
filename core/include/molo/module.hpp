@@ -30,7 +30,7 @@ struct ModuleRecord {
 
 struct HostInfo {
     uint32_t pid = 0;
-    std::string core_version = "0.1.0";
+    std::string core_version = "0.4.0";
     std::string edition = "Unknown";
     std::string exe_sha256;
     std::string exe_path_utf8;

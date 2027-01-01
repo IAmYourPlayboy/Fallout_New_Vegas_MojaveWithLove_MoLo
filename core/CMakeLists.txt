@@ -95,6 +95,7 @@ add_executable(molo_core_tests
     tests/test_session_handshake.cpp
     tests/test_module_host.cpp
     tests/test_core_config.cpp
+    tests/test_phase1_crash_mailbox.cpp
 )
 
 target_link_libraries(molo_core_tests PRIVATE
@@ -108,3 +109,5 @@ endif()
 
 include(CTest)
 add_test(NAME molo_core_tests COMMAND molo_core_tests)
+add_test(NAME test_phase1_crash_mailbox COMMAND molo_core_tests "[test_phase1_crash_mailbox]")
+add_test(NAME a4_handle_whitelist_audit COMMAND molo_core_tests "[a4_handle_whitelist_audit]")

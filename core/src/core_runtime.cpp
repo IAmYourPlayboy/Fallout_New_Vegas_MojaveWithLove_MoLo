@@ -24,6 +24,7 @@
 #include "molo/module.hpp"
 #include "molo/pattern_scanner.hpp"
 #include "molo/pe_inspector.hpp"
+#include "molo/phase1_shared.hpp"
 #include "molo/pipe_client.hpp"
 #include "molo/session_handshake.hpp"
 #include "molo/win32_raii.hpp"
@@ -31,6 +32,26 @@
 namespace molo {
 
 namespace {
+
+struct PodPeCopy {
+    bool ok;
+    uint8_t bytes[4096];
+};
+
+// POD-only SEH helper so PE header inspection never throws across C++ frames (prevents C2712).
+PodPeCopy SehCopyPeHeaderPod(const uint8_t* base) noexcept {
+    PodPeCopy out{};
+    if (base == nullptr) {
+        return out;
+    }
+    __try {
+        std::memcpy(out.bytes, base, sizeof(out.bytes));
+        out.ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out.ok = false;
+    }
+    return out;
+}
 
 std::atomic<bool> g_started{false};
 std::atomic<bool> g_shutdown_requested{false};
@@ -256,9 +277,13 @@ void CoreRuntime::RequestShutdown() {
 }
 
 void CoreRuntime::Run() {
+    const auto phase1_start = std::chrono::steady_clock::now();
+    ULONG stack_guarantee = 16384;
+    ::SetThreadStackGuarantee(&stack_guarantee);
+
     HostInfo host;
     host.pid = ::GetCurrentProcessId();
-    host.core_version = "0.2.0";
+    host.core_version = "0.4.0";
     host.exe_path_utf8 = GetCurrentExePathUtf8();
     host.data_dir_utf8 = GetEnvUtf8(L"MOLO_DATA_DIR");
     if (host.data_dir_utf8.empty()) {
@@ -267,33 +292,53 @@ void CoreRuntime::Run() {
             host.data_dir_utf8 = local_app + "\\MojaveWithLove";
         }
     }
-    host.pipe_name_utf8 = GetEnvUtf8(L"MOLO_PIPE_NAME");
-    host.session_id = GetEnvUtf8(L"MOLO_SESSION_ID");
-    host.edition = GetEnvUtf8(L"MOLO_EDITION");
-    if (host.edition.empty()) {
-        host.edition = "Unknown";
-    }
+    const std::string env_pipe_name = GetEnvUtf8(L"MOLO_PIPE_NAME");
+    const std::string env_session_id = GetEnvUtf8(L"MOLO_SESSION_ID");
+    const std::string env_edition = GetEnvUtf8(L"MOLO_EDITION");
+    const std::string env_config_path = GetEnvUtf8(L"MOLO_CONFIG_PATH");
+    const std::string env_init_handles = GetEnvUtf8(L"MOLO_INIT_HANDLES");
 
-    // Fallback to active-session.json when env vars were stripped (e.g. SteamStub relaunch)
+    host.pipe_name_utf8 = env_pipe_name;
+    host.session_id = env_session_id;
+    host.edition = env_edition.empty() ? "Unknown" : env_edition;
+    std::string config_path_utf8 = env_config_path;
+
+    // Phase 1: ALWAYS read active-session.json (before checking MOLO_SESSION_ID when crash_shm_name/expected_pid is present!)
     std::string handshake_warning;
-    std::string config_path_utf8 = GetEnvUtf8(L"MOLO_CONFIG_PATH");
-    if ((host.pipe_name_utf8.empty() || config_path_utf8.empty()) && !host.data_dir_utf8.empty()) {
+    std::optional<SessionHandshake> active_hs;
+    UniqueHandle named_shm_handle;
+    Phase1State* named_shm_view = nullptr;
+
+    if (!host.data_dir_utf8.empty()) {
         const auto hs_path = std::filesystem::path(Utf8ToWide(host.data_dir_utf8)) / L"runtime" /
                              L"active-session.json";
         std::ifstream hs_file(hs_path, std::ios::binary);
         if (hs_file) {
             std::ostringstream ss;
             ss << hs_file.rdbuf();
-            auto parsed =
-                ParseAndValidateSessionHandshake(ss.str(), host.exe_path_utf8, CurrentUnixMs());
+            auto parsed = ParseSessionHandshakeJson(ss.str());
             if (parsed.Ok()) {
-                if (host.pipe_name_utf8.empty()) {
-                    host.session_id = parsed.value->session_id;
-                    host.pipe_name_utf8 = parsed.value->pipe_name;
-                    host.edition = parsed.value->edition;
+                if (parsed.value->expected_pid == 0 && !parsed.value->crash_shm_name.empty()) {
+                    const std::wstring wshm = Utf8ToWide(parsed.value->crash_shm_name);
+                    named_shm_handle.Reset(
+                        ::OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wshm.c_str()));
+                    if (named_shm_handle) {
+                        named_shm_view = static_cast<Phase1State*>(::MapViewOfFile(
+                            named_shm_handle.Get(), FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemBytes));
+                    }
                 }
-                if (config_path_utf8.empty() && !parsed.value->config_path.empty()) {
-                    config_path_utf8 = parsed.value->config_path;
+                if (ValidateSessionForCurrentProcess(
+                        *parsed.value, named_shm_view, env_session_id, host.pid, host.exe_path_utf8,
+                        CurrentUnixMs())) {
+                    active_hs = std::move(*parsed.value);
+                    host.session_id = active_hs->session_id;
+                    host.pipe_name_utf8 = active_hs->pipe_name;
+                    host.edition = active_hs->edition;
+                    if (!active_hs->config_path.empty()) {
+                        config_path_utf8 = active_hs->config_path;
+                    }
+                } else if (host.pipe_name_utf8.empty()) {
+                    handshake_warning = "Rejected active-session.json for current process";
                 }
             } else if (host.pipe_name_utf8.empty()) {
                 handshake_warning = "Rejected active-session.json: " + parsed.error;
@@ -301,6 +346,55 @@ void CoreRuntime::Run() {
         }
     }
 
+    // Always ignore MOLO_INIT_HANDLES when crash_shm_name is specified (fallback modes)!
+    InheritedInitHandles init_handles{};
+    const bool use_direct_handles =
+        !(active_hs.has_value() && !active_hs->crash_shm_name.empty()) &&
+        ParseInitHandlesEnv(env_init_handles, init_handles);
+    if (use_direct_handles) {
+        ClearInheritFlagOnHandles(init_handles);
+    }
+
+    // Verify watcher_pid image when provided in fallback modes
+    UniqueHandle verified_watcher_handle;
+    uint32_t watcher_pid = 0;
+    if (active_hs.has_value() && active_hs->watcher_pid != 0) {
+        watcher_pid = active_hs->watcher_pid;
+    } else if (named_shm_view != nullptr && named_shm_view->watcher_pid != 0) {
+        watcher_pid = named_shm_view->watcher_pid;
+    }
+    if (watcher_pid != 0) {
+        HANDLE wh = nullptr;
+        if (IsExpectedWatcherProcess(watcher_pid, &wh)) {
+            verified_watcher_handle.Reset(wh);
+        }
+    }
+
+    // Signal Phase 1 completion BEFORE heavy Phase 2 work (SHA-256, PatternScanner, module attach)
+    if (use_direct_handles && init_handles.shared_mem != nullptr) {
+        auto* p1 = static_cast<Phase1State*>(
+            ::MapViewOfFile(init_handles.shared_mem, FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemBytes));
+        if (p1 != nullptr) {
+            const auto dur_ms = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - phase1_start)
+                    .count());
+            p1->struct_size = sizeof(Phase1State);
+            p1->phase1_duration_ms = dur_ms;
+            p1->vfs_rules_count = 0;
+            p1->status = static_cast<uint32_t>(Phase1Status::Ok);
+            ::UnmapViewOfFile(p1);
+        }
+        if (init_handles.phase1_done != nullptr) {
+            ::SetEvent(init_handles.phase1_done);
+        }
+    }
+    if (named_shm_view != nullptr) {
+        ::UnmapViewOfFile(named_shm_view);
+        named_shm_view = nullptr;
+    }
+
+    // Phase 2: Config, SEH-protected PE inspection, SHA-256, PatternScanner, IPC & Modules
     CoreConfig runtime_cfg;
     std::string config_warning;
     if (!config_path_utf8.empty()) {
@@ -325,13 +419,16 @@ void CoreRuntime::Run() {
     size_t text_size = 0;
     size_t image_size = 0;
     if (module_base != nullptr) {
-        // Inspect first 4 KiB header window safely
-        auto pe_res = memory::InspectPeBuffer(std::span<const uint8_t>(module_base, 4096u));
-        if (pe_res.Ok()) {
-            host.is_laa_4gb = pe_res.value->is_laa_4gb;
-            text_rva = pe_res.value->text_rva;
-            text_size = pe_res.value->text_size;
-            image_size = pe_res.value->size_of_image;
+        const PodPeCopy pe_copy = SehCopyPeHeaderPod(module_base);
+        if (pe_copy.ok) {
+            auto pe_res =
+                memory::InspectPeBuffer(std::span<const uint8_t>(pe_copy.bytes, sizeof(pe_copy.bytes)));
+            if (pe_res.Ok()) {
+                host.is_laa_4gb = pe_res.value->is_laa_4gb;
+                text_rva = pe_res.value->text_rva;
+                text_size = pe_res.value->text_size;
+                image_size = pe_res.value->size_of_image;
+            }
         }
     }
 
