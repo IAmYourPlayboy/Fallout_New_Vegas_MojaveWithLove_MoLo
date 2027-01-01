@@ -107,6 +107,7 @@ add_library(molo_core_lib STATIC
     src/vfs/vfs_manifest.cpp
     src/vfs/vfs_path.cpp
     src/vfs/vfs_hooks.cpp
+    src/sdk/hook_slab.cpp
     src/core_config.cpp
     src/session_handshake.cpp
     src/module_host.cpp
@@ -198,6 +199,7 @@ endif()
 add_executable(molo_sdk_tests
     tests/test_c11_abi.c
     tests/test_cabi_sdk.cpp
+    tests/test_hook_slab.cpp
 )
 
 target_link_libraries(molo_sdk_tests PRIVATE
@@ -210,7 +212,7 @@ if(MSVC)
         LANGUAGE C
         COMPILE_OPTIONS "/TC;/std:c11;/W4;/WX;/utf-8"
     )
-    set_source_files_properties(tests/test_cabi_sdk.cpp PROPERTIES
+    set_source_files_properties(tests/test_cabi_sdk.cpp tests/test_hook_slab.cpp PROPERTIES
         COMPILE_OPTIONS "/W4;/permissive-;/Zc:__cplusplus;/EHsc;/utf-8"
     )
 endif()
@@ -238,3 +240,7 @@ add_test(NAME b6_cross_volume_and_case4_detach COMMAND molo_vfs_tests "[b6_cross
 add_test(NAME molo_sdk_tests COMMAND molo_sdk_tests)
 add_test(NAME test_c11_abi COMMAND molo_sdk_tests "[test_c11_abi]")
 add_test(NAME test_cabi_sdk COMMAND molo_sdk_tests "[test_cabi_sdk]")
+add_test(NAME d2_mid_hook_regs_eflags_lasterr COMMAND molo_sdk_tests "[d2_mid_hook_regs_eflags_lasterr]")
+add_test(NAME d3_tls_deadlock_and_dekker COMMAND molo_sdk_tests "[d3_tls_deadlock_and_dekker]")
+add_test(NAME d4_wx_slab_quota_chaining COMMAND molo_sdk_tests "[d4_wx_slab_quota_chaining]")
+add_test(NAME d6_tick_budget_watchdog COMMAND molo_sdk_tests "[d6_tick_budget_watchdog]")
