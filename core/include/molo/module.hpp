@@ -12,6 +12,7 @@
 
 #include "molo/bridges.hpp"
 #include "molo/core_config.hpp"
+#include "molo/ipc_router.hpp"
 #include "molo/pattern_scanner.hpp"
 
 namespace molo {
@@ -49,12 +50,10 @@ public:
 
 class IIpcClient {
 public:
-    using MessageHandler = std::function<void(std::string_view raw_json)>;
-
     virtual ~IIpcClient() = default;
     virtual bool SendJson(std::string_view json_utf8) = 0;
     virtual bool IsConnected() const noexcept = 0;
-    virtual void SetMessageHandler(MessageHandler handler) = 0;
+    virtual IpcRouter& Router() = 0;
 };
 
 class IPatternScanner {

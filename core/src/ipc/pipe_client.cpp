@@ -133,9 +133,8 @@ bool NamedPipeClient::IsConnected() const noexcept {
     return connected_.load(std::memory_order_acquire) && pipe_.Valid();
 }
 
-void NamedPipeClient::SetMessageHandler(MessageHandler handler) {
-    std::lock_guard<std::mutex> lock(handler_mutex_);
-    handler_ = std::move(handler);
+IpcRouter& NamedPipeClient::Router() {
+    return router_;
 }
 
 bool NamedPipeClient::SendJson(std::string_view json_utf8) {
@@ -411,14 +410,7 @@ void NamedPipeClient::ReadLoop() {
         if (!ReadExact(reinterpret_cast<uint8_t*>(body.data()), body.size())) {
             break;
         }
-        MessageHandler cb;
-        {
-            std::lock_guard<std::mutex> lock(handler_mutex_);
-            cb = handler_;
-        }
-        if (cb) {
-            cb(body);
-        }
+        router_.DispatchIncoming(body);
     }
     connected_.store(false, std::memory_order_release);
 }

@@ -35,7 +35,11 @@ bool CoreHeartbeatModule::OnAttach(CoreContext& ctx) {
     start_time_ = std::chrono::steady_clock::now();
     ::ResetEvent(stop_event_.Get());
 
-    ctx_->Ipc().SetMessageHandler([this](std::string_view raw) { HandleIncomingMessage(raw); });
+    auto handler = [this](std::string_view raw) { HandleIncomingMessage(raw); };
+    ping_v1_handle_ =
+        ctx_->Ipc().Router().RegisterHandler("CoreHeartbeat", "Ping", "", IpcDispatchLane::Worker, handler);
+    ping_v2_handle_ = ctx_->Ipc().Router().RegisterHandler(
+        "CoreHeartbeat", "core.ping", "", IpcDispatchLane::Worker, std::move(handler));
 
     running_.store(true, std::memory_order_release);
     worker_ = std::thread(&CoreHeartbeatModule::HeartbeatLoop, this);
@@ -47,7 +51,14 @@ void CoreHeartbeatModule::OnDetach() {
         return;
     }
     if (ctx_ != nullptr) {
-        ctx_->Ipc().SetMessageHandler(nullptr);
+        if (ping_v1_handle_ != 0) {
+            (void)ctx_->Ipc().Router().UnregisterHandler("CoreHeartbeat", ping_v1_handle_);
+            ping_v1_handle_ = 0;
+        }
+        if (ping_v2_handle_ != 0) {
+            (void)ctx_->Ipc().Router().UnregisterHandler("CoreHeartbeat", ping_v2_handle_);
+            ping_v2_handle_ = 0;
+        }
     }
     if (stop_event_.Valid()) {
         ::SetEvent(stop_event_.Get());
@@ -98,7 +109,11 @@ void CoreHeartbeatModule::HandleIncomingMessage(std::string_view raw_json) {
         return;
     }
     const nlohmann::json& doc = *parsed;
-    if (doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
+    const int ver = doc.value("v", 0);
+    const std::string msg_type = doc.value("type", "");
+    const bool is_v1_ping = (ver == 1 && msg_type == "Ping");
+    const bool is_v2_ping = (ver == 2 && msg_type == "core.ping");
+    if (!is_v1_ping && !is_v2_ping) {
         return;
     }
     const auto payload_it = doc.find("payload");
@@ -109,6 +124,25 @@ void CoreHeartbeatModule::HandleIncomingMessage(std::string_view raw_json) {
     const auto sent_it = payload_it->find("sent_ts_ms");
     if (nonce_it == payload_it->end() || !nonce_it->is_string() || sent_it == payload_it->end() ||
         !sent_it->is_number_unsigned()) {
+        return;
+    }
+    if (is_v2_ping) {
+        const nlohmann::json pong = {
+            {"v", 2},
+            {"kind", "reply"},
+            {"type", "core.pong"},
+            {"id", doc.value("id", static_cast<uint64_t>(0))},
+            {"ok", true},
+            {"error", nullptr},
+            {"ts_ms", NowUnixMs()},
+            {"payload",
+             {
+                 {"nonce", nonce_it->get<std::string>()},
+                 {"sent_ts_ms", sent_it->get<uint64_t>()},
+                 {"core_uptime_ms", UptimeMs()},
+             }},
+        };
+        ctx_->Ipc().SendJson(ipc::SafeDumpJson(pong));
         return;
     }
     const nlohmann::json pong = {

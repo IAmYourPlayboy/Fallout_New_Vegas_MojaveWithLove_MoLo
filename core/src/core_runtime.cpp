@@ -510,43 +510,46 @@ void CoreRuntime::Run() {
     module_host.AttachAll(runtime_cfg);
 
     const bool heartbeat_enabled = runtime_cfg.IsModuleEnabled("CoreHeartbeat", true);
+    uint64_t fallback_ping_handle = 0;
     if (!heartbeat_enabled) {
-        ipc_client.SetMessageHandler([&ipc_client, runtime_start](std::string_view raw) {
-            const auto parsed = ipc::SafeParseJson(raw);
-            if (!parsed.has_value() || !parsed->is_object()) {
-                return;
-            }
-            const nlohmann::json& doc = *parsed;
-            if (doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
-                return;
-            }
-            const auto p_it = doc.find("payload");
-            if (p_it == doc.end() || !p_it->is_object()) {
-                return;
-            }
-            const auto nonce_it = p_it->find("nonce");
-            const auto sent_it = p_it->find("sent_ts_ms");
-            if (nonce_it == p_it->end() || !nonce_it->is_string() || sent_it == p_it->end() ||
-                !sent_it->is_number_unsigned()) {
-                return;
-            }
-            const auto elapsed_ms = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - runtime_start)
-                    .count());
-            const nlohmann::json pong = {
-                {"v", 1},
-                {"type", "Pong"},
-                {"ts_ms", CurrentUnixMs()},
-                {"payload",
-                 {
-                     {"nonce", nonce_it->get<std::string>()},
-                     {"sent_ts_ms", sent_it->get<uint64_t>()},
-                     {"core_uptime_ms", elapsed_ms},
-                 }},
-            };
-            ipc_client.SendJson(ipc::SafeDumpJson(pong));
-        });
+        fallback_ping_handle = ipc_client.Router().RegisterHandler(
+            "MoLo.Core", "Ping", "", IpcDispatchLane::Worker,
+            [&ipc_client, runtime_start](std::string_view raw) {
+                const auto parsed = ipc::SafeParseJson(raw);
+                if (!parsed.has_value() || !parsed->is_object()) {
+                    return;
+                }
+                const nlohmann::json& doc = *parsed;
+                if (doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
+                    return;
+                }
+                const auto p_it = doc.find("payload");
+                if (p_it == doc.end() || !p_it->is_object()) {
+                    return;
+                }
+                const auto nonce_it = p_it->find("nonce");
+                const auto sent_it = p_it->find("sent_ts_ms");
+                if (nonce_it == p_it->end() || !nonce_it->is_string() || sent_it == p_it->end() ||
+                    !sent_it->is_number_unsigned()) {
+                    return;
+                }
+                const auto elapsed_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - runtime_start)
+                        .count());
+                const nlohmann::json pong = {
+                    {"v", 1},
+                    {"type", "Pong"},
+                    {"ts_ms", CurrentUnixMs()},
+                    {"payload",
+                     {
+                         {"nonce", nonce_it->get<std::string>()},
+                         {"sent_ts_ms", sent_it->get<uint64_t>()},
+                         {"core_uptime_ms", elapsed_ms},
+                     }},
+                };
+                ipc_client.SendJson(ipc::SafeDumpJson(pong));
+            });
     }
 
     if (ipc_client.IsConnected()) {
@@ -579,7 +582,10 @@ void CoreRuntime::Run() {
     }
 
     module_host.DetachAll();
-    ipc_client.SetMessageHandler(nullptr);
+    if (fallback_ping_handle != 0) {
+        (void)ipc_client.Router().UnregisterHandler("MoLo.Core", fallback_ping_handle);
+        fallback_ping_handle = 0;
+    }
     std::string bye_json;
     if (ipc_client.IsConnected()) {
         const nlohmann::json bye = {

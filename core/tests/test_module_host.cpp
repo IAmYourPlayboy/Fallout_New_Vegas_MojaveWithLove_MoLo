@@ -29,12 +29,10 @@ public:
 
 class NullIpc final : public IIpcClient {
 public:
-    bool has_handler = false;
+    IpcRouter router;
     bool SendJson(std::string_view /*json_utf8*/) override { return false; }
     bool IsConnected() const noexcept override { return false; }
-    void SetMessageHandler(MessageHandler handler) override {
-        has_handler = static_cast<bool>(handler);
-    }
+    IpcRouter& Router() override { return router; }
 };
 
 class NullScanner final : public IPatternScanner {
@@ -154,7 +152,7 @@ TEST_CASE("CoreHeartbeatModule clears IPC message handler on OnDetach", "[core][
     MockContext ctx;
     CoreHeartbeatModule mod;
     REQUIRE(mod.OnAttach(ctx));
-    CHECK(ctx.ipc.has_handler);
+    CHECK(ctx.ipc.router.ActiveHandlerCount() > 0);
     mod.OnDetach();
-    CHECK_FALSE(ctx.ipc.has_handler);
+    CHECK(ctx.ipc.router.ActiveHandlerCount() == 0);
 }

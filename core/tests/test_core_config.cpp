@@ -18,9 +18,10 @@ public:
 
 class DummyIpc final : public IIpcClient {
 public:
+    IpcRouter router;
     bool SendJson(std::string_view /*json*/) override { return false; }
     bool IsConnected() const noexcept override { return false; }
-    void SetMessageHandler(MessageHandler /*handler*/) override {}
+    IpcRouter& Router() override { return router; }
 };
 
 class DummyScanner final : public IPatternScanner {

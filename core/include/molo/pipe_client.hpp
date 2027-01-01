@@ -48,7 +48,7 @@ public:
     bool SendJson(std::string_view json_utf8) override;
     bool SendJsonWithPriority(OutPriority priority, std::string_view json_utf8);
     bool IsConnected() const noexcept override;
-    void SetMessageHandler(MessageHandler handler) override;
+    IpcRouter& Router() override;
 
 private:
     void EnsureWriterStartedLocked();
@@ -78,8 +78,7 @@ private:
     std::vector<uint8_t> final_shutdown_frame_;
     std::chrono::steady_clock::time_point shutdown_deadline_{};
 
-    std::mutex handler_mutex_;
-    MessageHandler handler_;
+    IpcRouter router_;
     std::thread reader_thread_;
     std::thread writer_thread_;
 };

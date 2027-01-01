@@ -25,6 +25,8 @@ private:
     static uint64_t NowUnixMs() noexcept;
 
     CoreContext* ctx_ = nullptr;
+    uint64_t ping_v1_handle_ = 0;
+    uint64_t ping_v2_handle_ = 0;
     std::chrono::steady_clock::time_point start_time_;
     UniqueHandle stop_event_;
     std::atomic<bool> running_{false};

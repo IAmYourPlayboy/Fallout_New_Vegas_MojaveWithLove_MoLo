@@ -35,6 +35,7 @@ add_library(molo_core_lib STATIC
     src/memory/pattern_scanner.cpp
     src/memory/pe_inspector.cpp
     src/ipc/ipc_framing.cpp
+    src/ipc/ipc_router.cpp
     src/ipc/pipe_client.cpp
     src/core_config.cpp
     src/session_handshake.cpp
@@ -93,6 +94,7 @@ add_executable(molo_core_tests
     tests/test_pattern_scanner.cpp
     tests/test_pe_inspector.cpp
     tests/test_ipc_framing.cpp
+    tests/test_ipc_router.cpp
     tests/test_session_handshake.cpp
     tests/test_module_host.cpp
     tests/test_core_config.cpp
@@ -116,4 +118,5 @@ add_test(NAME c2_stack_overflow_and_storm COMMAND molo_core_tests "[c2_stack_ove
 add_test(NAME c3_dead_watcher_immediate_break COMMAND molo_core_tests "[c3_dead_watcher_immediate_break]")
 add_test(NAME c4_dump_rotation_and_sanitize COMMAND molo_core_tests "[c4_dump_rotation_and_sanitize]")
 add_test(NAME test_ipc_framing COMMAND molo_core_tests "[test_ipc_framing]")
+add_test(NAME test_ipc_router COMMAND molo_core_tests "[test_ipc_router]")
 add_test(NAME a5_detach_shutdown_stress COMMAND molo_core_tests "[a5_detach_shutdown_stress]")
