@@ -142,15 +142,12 @@ Result<std::string> ComputeFileSha256Hex(const std::wstring& path) {
 
 class FileAndIpcLogger final : public ILogger {
 public:
-    FileAndIpcLogger(std::string data_dir_utf8, IIpcClient& ipc, LogLevel min_level)
+    FileAndIpcLogger(std::string data_dir_utf8, ipc::NamedPipeClient& ipc, LogLevel min_level)
         : ipc_(ipc), min_level_(min_level) {
         if (!data_dir_utf8.empty()) {
-            std::error_code ec;
-            const auto logs_dir = std::filesystem::path(Utf8ToWide(data_dir_utf8)) / L"logs";
-            std::filesystem::create_directories(logs_dir, ec);
-            if (!ec) {
-                file_.open(logs_dir / L"molo-core.log", std::ios::out | std::ios::app);
-            }
+            const auto log_path =
+                std::filesystem::path(Utf8ToWide(data_dir_utf8)) / L"logs" / L"molo-core.log";
+            ipc_.ConfigureLogFile(log_path.wstring());
         }
     }
 
@@ -159,38 +156,37 @@ public:
             return;
         }
         const uint64_t ts = CurrentUnixMs();
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (file_.is_open()) {
-                file_ << "[" << ts << "] [" << level << "] [" << module << "] " << message << "\n";
-                file_.flush();
-            }
-        }
+        std::string line;
+        line.reserve(64 + level.size() + module.size() + message.size());
+        line.push_back('[');
+        line.append(std::to_string(ts));
+        line.append("] [");
+        line.append(level);
+        line.append("] [");
+        line.append(module);
+        line.append("] ");
+        line.append(message);
+        ipc_.EnqueueLogLine(std::move(line));
+
         if (ipc_.IsConnected()) {
-            try {
-                const nlohmann::json ev = {
-                    {"v", 1},
-                    {"type", "LogEvent"},
-                    {"ts_ms", ts},
-                    {"payload",
-                     {
-                         {"level", level},
-                         {"module", module},
-                         {"message", message},
-                     }},
-                };
-                ipc_.SendJson(ev.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
-            } catch (...) {
-                // Never allow logging serialization failures to crash the host game process
-            }
+            const nlohmann::json ev = {
+                {"v", 1},
+                {"type", "LogEvent"},
+                {"ts_ms", ts},
+                {"payload",
+                 {
+                     {"level", level},
+                     {"module", module},
+                     {"message", message},
+                 }},
+            };
+            ipc_.SendJsonWithPriority(ipc::OutPriority::Log, ipc::SafeDumpJson(ev));
         }
     }
 
 private:
-    IIpcClient& ipc_;
+    ipc::NamedPipeClient& ipc_;
     LogLevel min_level_ = LogLevel::Info;
-    std::mutex mu_;
-    std::ofstream file_;
 };
 
 class HostPatternScanner final : public IPatternScanner {
@@ -516,30 +512,40 @@ void CoreRuntime::Run() {
     const bool heartbeat_enabled = runtime_cfg.IsModuleEnabled("CoreHeartbeat", true);
     if (!heartbeat_enabled) {
         ipc_client.SetMessageHandler([&ipc_client, runtime_start](std::string_view raw) {
-            try {
-                const auto doc = nlohmann::json::parse(raw);
-                if (!doc.is_object() || doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
-                    return;
-                }
-                const auto& p = doc.at("payload");
-                const auto elapsed_ms = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - runtime_start)
-                        .count());
-                const nlohmann::json pong = {
-                    {"v", 1},
-                    {"type", "Pong"},
-                    {"ts_ms", CurrentUnixMs()},
-                    {"payload",
-                     {
-                         {"nonce", p.at("nonce").get<std::string>()},
-                         {"sent_ts_ms", p.at("sent_ts_ms").get<uint64_t>()},
-                         {"core_uptime_ms", elapsed_ms},
-                     }},
-                };
-                ipc_client.SendJson(pong.dump());
-            } catch (...) {
+            const auto parsed = ipc::SafeParseJson(raw);
+            if (!parsed.has_value() || !parsed->is_object()) {
+                return;
             }
+            const nlohmann::json& doc = *parsed;
+            if (doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
+                return;
+            }
+            const auto p_it = doc.find("payload");
+            if (p_it == doc.end() || !p_it->is_object()) {
+                return;
+            }
+            const auto nonce_it = p_it->find("nonce");
+            const auto sent_it = p_it->find("sent_ts_ms");
+            if (nonce_it == p_it->end() || !nonce_it->is_string() || sent_it == p_it->end() ||
+                !sent_it->is_number_unsigned()) {
+                return;
+            }
+            const auto elapsed_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - runtime_start)
+                    .count());
+            const nlohmann::json pong = {
+                {"v", 1},
+                {"type", "Pong"},
+                {"ts_ms", CurrentUnixMs()},
+                {"payload",
+                 {
+                     {"nonce", nonce_it->get<std::string>()},
+                     {"sent_ts_ms", sent_it->get<uint64_t>()},
+                     {"core_uptime_ms", elapsed_ms},
+                 }},
+            };
+            ipc_client.SendJson(ipc::SafeDumpJson(pong));
         });
     }
 
@@ -563,7 +569,7 @@ void CoreRuntime::Run() {
                  {"modules", mods},
              }},
         };
-        ipc_client.SendJson(hello.dump());
+        ipc_client.SendJson(ipc::SafeDumpJson(hello));
         logger.Log("info", "MoLo.Core", "Sent CoreHello over IPC bridge");
     }
 
@@ -574,6 +580,7 @@ void CoreRuntime::Run() {
 
     module_host.DetachAll();
     ipc_client.SetMessageHandler(nullptr);
+    std::string bye_json;
     if (ipc_client.IsConnected()) {
         const nlohmann::json bye = {
             {"v", 1},
@@ -581,8 +588,9 @@ void CoreRuntime::Run() {
             {"ts_ms", CurrentUnixMs()},
             {"payload", {{"reason", "process_detach"}}},
         };
-        ipc_client.SendJson(bye.dump());
+        bye_json = ipc::SafeDumpJson(bye);
     }
+    ipc_client.BeginGracefulShutdown(200, bye_json);
     ipc_client.Disconnect();
 }
 

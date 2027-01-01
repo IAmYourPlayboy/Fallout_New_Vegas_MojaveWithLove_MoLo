@@ -4,6 +4,29 @@
 
 namespace molo::ipc {
 
+std::string SafeDumpJson(const nlohmann::json& j) noexcept {
+    try {
+        return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    } catch (...) {
+        return "{}";
+    }
+}
+
+std::optional<nlohmann::json> SafeParseJson(std::string_view raw) noexcept {
+    if (raw.empty()) {
+        return std::nullopt;
+    }
+    try {
+        nlohmann::json doc = nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
+        if (doc.is_discarded()) {
+            return std::nullopt;
+        }
+        return doc;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 Result<std::vector<uint8_t>> EncodeFrame(std::string_view json_utf8) {
     if (json_utf8.empty()) {
         return Result<std::vector<uint8_t>>::Failure("cannot encode empty IPC frame");

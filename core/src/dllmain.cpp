@@ -7,7 +7,6 @@
 #include <Windows.h>
 
 #include <atomic>
-#include <cstdint>
 
 #include "molo/core_runtime.hpp"
 
@@ -30,36 +29,11 @@ void SpawnWorkerOnce() noexcept {
     }
 }
 
-// Minimal xNVSE ABI structs for optional interop without coupling to full NVSE SDK headers in v0.1
-struct NvsePluginInfo {
-    uint32_t infoVersion;
-    const char* name;
-    uint32_t version;
-};
-
 }  // namespace
 
-extern "C" {
-
-__declspec(dllexport) bool __cdecl NVSEPlugin_Query(
-    const void* /*nvse*/,
-    NvsePluginInfo* info) {
-    if (info == nullptr) {
-        return false;
-    }
-    info->infoVersion = 1;
-    info->name = "MoLo.Core";
-    info->version = 1;
-    return true;
-}
-
-__declspec(dllexport) bool __cdecl NVSEPlugin_Load(const void* /*nvse*/) {
-    SpawnWorkerOnce();
-    return true;
-}
-
-}  // extern "C"
-
+// Strictly non-blocking DllMain (v0.4 Spec §0.3 Bug #7 & #9):
+// - Deprecated NVSEPlugin_* exports removed (replaced by virtual /MT molo_xnvse_shim.dll in Phase 3).
+// - On DLL_PROCESS_DETACH for ANY lpReserved: ONLY atomic disarm + SetEvent (0 waits, 0 join, 0 I/O).
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
     if (reason == DLL_PROCESS_ATTACH) {
         ::DisableThreadLibraryCalls(hinst);

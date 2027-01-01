@@ -115,3 +115,5 @@ add_test(NAME a4_handle_whitelist_audit COMMAND molo_core_tests "[a4_handle_whit
 add_test(NAME c2_stack_overflow_and_storm COMMAND molo_core_tests "[c2_stack_overflow_and_storm]")
 add_test(NAME c3_dead_watcher_immediate_break COMMAND molo_core_tests "[c3_dead_watcher_immediate_break]")
 add_test(NAME c4_dump_rotation_and_sanitize COMMAND molo_core_tests "[c4_dump_rotation_and_sanitize]")
+add_test(NAME test_ipc_framing COMMAND molo_core_tests "[test_ipc_framing]")
+add_test(NAME a5_detach_shutdown_stress COMMAND molo_core_tests "[a5_detach_shutdown_stress]")

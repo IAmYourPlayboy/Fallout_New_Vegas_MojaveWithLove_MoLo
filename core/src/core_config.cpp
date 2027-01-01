@@ -4,6 +4,8 @@
 #include <cctype>
 #include <nlohmann/json.hpp>
 
+#include "molo/ipc_framing.hpp"
+
 namespace molo {
 
 namespace {
@@ -45,13 +47,11 @@ bool CoreConfig::ShouldLog(std::string_view level) const noexcept {
 }
 
 Result<CoreConfig> ParseCoreConfig(std::string_view json_utf8) {
-    nlohmann::json doc;
-    try {
-        doc = nlohmann::json::parse(json_utf8);
-    } catch (const std::exception& ex) {
-        return Result<CoreConfig>::Failure(std::string("malformed core config json: ") +
-                                           ex.what());
+    auto parsed = ipc::SafeParseJson(json_utf8);
+    if (!parsed.has_value()) {
+        return Result<CoreConfig>::Failure("malformed core config json");
     }
+    const nlohmann::json& doc = *parsed;
 
     if (!doc.is_object()) {
         return Result<CoreConfig>::Failure("core config root must be a JSON object");

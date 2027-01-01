@@ -2,6 +2,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "molo/ipc_framing.hpp"
+
 namespace molo {
 
 CoreHeartbeatModule::CoreHeartbeatModule()
@@ -13,7 +15,7 @@ CoreHeartbeatModule::~CoreHeartbeatModule() {
 }
 
 ModuleInfo CoreHeartbeatModule::GetInfo() const {
-    return ModuleInfo{"CoreHeartbeat", "0.2.0", true};
+    return ModuleInfo{"CoreHeartbeat", "0.4.0", true};
 }
 
 uint64_t CoreHeartbeatModule::UptimeMs() const noexcept {
@@ -83,7 +85,7 @@ void CoreHeartbeatModule::HeartbeatLoop() {
                  {"active_modules", active},
              }},
         };
-        ctx_->Ipc().SendJson(hb.dump());
+        ctx_->Ipc().SendJson(ipc::SafeDumpJson(hb));
     }
 }
 
@@ -91,30 +93,36 @@ void CoreHeartbeatModule::HandleIncomingMessage(std::string_view raw_json) {
     if (ctx_ == nullptr) {
         return;
     }
-    try {
-        const auto doc = nlohmann::json::parse(raw_json);
-        if (!doc.is_object() || doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
-            return;
-        }
-        const auto& p = doc.at("payload");
-        const std::string nonce = p.at("nonce").get<std::string>();
-        const uint64_t sent_ts_ms = p.at("sent_ts_ms").get<uint64_t>();
-        const nlohmann::json pong = {
-            {"v", 1},
-            {"type", "Pong"},
-            {"ts_ms", NowUnixMs()},
-            {"payload",
-             {
-                 {"nonce", nonce},
-                 {"sent_ts_ms", sent_ts_ms},
-                 {"core_uptime_ms", UptimeMs()},
-             }},
-        };
-        ctx_->Ipc().SendJson(pong.dump());
-    } catch (const std::exception& ex) {
-        ctx_->Logger().Log(
-            "warn", "CoreHeartbeat", std::string("Ignored invalid IPC message: ") + ex.what());
+    const auto parsed = ipc::SafeParseJson(raw_json);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return;
     }
+    const nlohmann::json& doc = *parsed;
+    if (doc.value("v", 0) != 1 || doc.value("type", "") != "Ping") {
+        return;
+    }
+    const auto payload_it = doc.find("payload");
+    if (payload_it == doc.end() || !payload_it->is_object()) {
+        return;
+    }
+    const auto nonce_it = payload_it->find("nonce");
+    const auto sent_it = payload_it->find("sent_ts_ms");
+    if (nonce_it == payload_it->end() || !nonce_it->is_string() || sent_it == payload_it->end() ||
+        !sent_it->is_number_unsigned()) {
+        return;
+    }
+    const nlohmann::json pong = {
+        {"v", 1},
+        {"type", "Pong"},
+        {"ts_ms", NowUnixMs()},
+        {"payload",
+         {
+             {"nonce", nonce_it->get<std::string>()},
+             {"sent_ts_ms", sent_it->get<uint64_t>()},
+             {"core_uptime_ms", UptimeMs()},
+         }},
+    };
+    ctx_->Ipc().SendJson(ipc::SafeDumpJson(pong));
 }
 
 }  // namespace molo
