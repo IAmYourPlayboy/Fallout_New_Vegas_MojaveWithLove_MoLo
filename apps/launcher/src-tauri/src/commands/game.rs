@@ -9,6 +9,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::Mutex;
 
+use crate::bridges::activity_source::IpcBridgeActivitySource;
 use crate::config::{load_config, normalize_windows_path_key, save_config};
 use crate::discovery::plugins::default_plugins_txt_path;
 use crate::discovery::{
@@ -156,10 +157,12 @@ async fn fail_launch(
     guard: &Arc<Mutex<LaunchGuard>>,
     snapshot: &Arc<Mutex<BridgeSnapshot>>,
     fos_source: &Arc<FosActivitySource>,
+    bridge_activity: &Arc<IpcBridgeActivitySource<FosActivitySource>>,
     net: Option<&NetHandle>,
     pid: Option<u32>,
     message: String,
 ) {
+    bridge_activity.clear_ipc_session();
     fos_source.set_in_game(false, 0);
     if let Some(n) = net {
         n.notify_activity_changed().await;
@@ -252,6 +255,7 @@ pub async fn launch_game(
                 &state.guard,
                 &state.snapshot,
                 &state.fos_source,
+                &state.bridge_activity,
                 net_opt.as_ref(),
                 None,
                 err.to_string(),
@@ -297,6 +301,7 @@ pub async fn launch_game(
                 &state.guard,
                 &state.snapshot,
                 &state.fos_source,
+                &state.bridge_activity,
                 net_opt.as_ref(),
                 None,
                 err.to_string(),
@@ -326,6 +331,7 @@ pub async fn launch_game(
                     &state.guard,
                     &state.snapshot,
                     &state.fos_source,
+                    &state.bridge_activity,
                     net_opt.as_ref(),
                     None,
                     err.to_string(),
@@ -354,6 +360,7 @@ pub async fn launch_game(
             &state.guard,
             &state.snapshot,
             &state.fos_source,
+            &state.bridge_activity,
             net_opt.as_ref(),
             None,
             err.to_string(),
@@ -375,6 +382,7 @@ pub async fn launch_game(
                 &state.guard,
                 &state.snapshot,
                 &state.fos_source,
+                &state.bridge_activity,
                 net_opt.as_ref(),
                 None,
                 err.to_string(),
@@ -405,6 +413,7 @@ pub async fn launch_game(
                 &state.guard,
                 &state.snapshot,
                 &state.fos_source,
+                &state.bridge_activity,
                 net_opt.as_ref(),
                 None,
                 err.to_string(),
@@ -428,6 +437,7 @@ pub async fn launch_game(
     let pipe_arc = Arc::clone(&state.active_pipe);
     let in_game_arc = Arc::clone(&state.in_game);
     let fos_arc = Arc::clone(&state.fos_source);
+    let bridge_activity_arc = Arc::clone(&state.bridge_activity);
     let mut pipe_handle_bg = Arc::clone(&pipe_handle);
     let mut session_id_bg = session_id.clone();
     let data_dir = state.data_dir.clone();
@@ -474,6 +484,7 @@ pub async fn launch_game(
                         "Канал IPC закрыт".to_string(),
                         &in_game_arc,
                         &fos_arc,
+                        &bridge_activity_arc,
                         net_opt.as_ref(),
                         &data_dir,
                         &session_id_bg,
@@ -560,6 +571,7 @@ pub async fn launch_game(
                                 format!("Игра завершена ({})", bye.reason),
                                 &in_game_arc,
                                 &fos_arc,
+                                &bridge_activity_arc,
                                 net_opt.as_ref(),
                                 &data_dir,
                                 &session_id_bg,
@@ -706,6 +718,7 @@ pub async fn launch_game(
                                 format!("Игра завершена ({})", bye.reason),
                                 &in_game_arc,
                                 &fos_arc,
+                                &bridge_activity_arc,
                                 net_opt.as_ref(),
                                 &data_dir,
                                 &session_id_bg,
@@ -718,10 +731,15 @@ pub async fn launch_game(
                             .await;
                             return;
                         }
+                        IpcMessageV2::GameActivity(act) => {
+                            bridge_activity_arc.update_from_ipc(act);
+                            if let Some(ref n) = net_opt {
+                                n.notify_activity_changed().await;
+                            }
+                        }
                         IpcMessageV2::LauncherWelcome(_)
                         | IpcMessageV2::CorePing(_)
                         | IpcMessageV2::CorePong(_)
-                        | IpcMessageV2::GameActivity(_)
                         | IpcMessageV2::PluginMsg(_) => {}
                     },
                     PipeServerEvent::Disconnected(reason) => {
@@ -735,6 +753,7 @@ pub async fn launch_game(
                             reason,
                             &in_game_arc,
                             &fos_arc,
+                            &bridge_activity_arc,
                             net_opt.as_ref(),
                             &data_dir,
                             &session_id_bg,
@@ -903,6 +922,7 @@ pub async fn launch_game(
             reason,
             &in_game_arc,
             &fos_arc,
+            &bridge_activity_arc,
             net_opt.as_ref(),
             &data_dir,
             &session_id_bg,
@@ -937,6 +957,7 @@ async fn return_final(
     reason: String,
     in_game_arc: &Arc<std::sync::atomic::AtomicBool>,
     fos_arc: &Arc<FosActivitySource>,
+    bridge_activity: &Arc<IpcBridgeActivitySource<FosActivitySource>>,
     net_opt: Option<&NetHandle>,
     data_dir: &std::path::Path,
     session_id_bg: &str,
@@ -946,6 +967,7 @@ async fn return_final(
     guard_arc: &Arc<Mutex<LaunchGuard>>,
     ui_gate_opt: Option<&UiGateHandle>,
 ) {
+    bridge_activity.clear_ipc_session();
     in_game_arc.store(false, Ordering::Release);
     fos_arc.set_in_game(false, 0);
     if let Some(n) = net_opt {

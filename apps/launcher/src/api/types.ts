@@ -67,6 +67,48 @@ export interface LogEventPayload {
   message: string;
 }
 
+export interface BridgeCapabilities {
+  phase2_ready: boolean;
+  xnvse_active: boolean;
+  main_loop_tick: boolean;
+  vfs_active: boolean;
+}
+
+export interface CapabilitiesChangedPayload {
+  capabilities: BridgeCapabilities;
+  reason: string;
+}
+
+export interface VfsRecentEvent {
+  ts_ms: number;
+  op: string;
+  path: string;
+  target: string;
+}
+
+export interface VfsStatusPayload {
+  vfs_mode: string;
+  vfs_hits: number;
+  vfs_cow_count: number;
+  vfs_whiteouts: number;
+  vfs_passthrough_count: number;
+  recent_events: VfsRecentEvent[];
+}
+
+export interface SaveEventPayload {
+  event_kind: string;
+  path_utf8: string;
+  source: string;
+}
+
+export interface CoreFaultPayload {
+  module_id: string;
+  status: string;
+  seh_code: string | null;
+  dump_path: string | null;
+  detail: string;
+}
+
 export interface BridgeSnapshot {
   state_rev?: number;
   state: BridgeConnectionState;
@@ -76,6 +118,11 @@ export interface BridgeSnapshot {
   heartbeat_count: number;
   last_uptime_ms: number | null;
   logs: LogEventPayload[];
+  capabilities?: BridgeCapabilities;
+  vfs_status?: VfsStatusPayload | null;
+  plugin_statuses?: ModuleStatusPayload[];
+  save_events?: SaveEventPayload[];
+  faults?: CoreFaultPayload[];
 }
 
 export interface BridgeStatusEvent {
@@ -301,6 +348,10 @@ export interface BridgeListeners {
   onHeartbeat: (ev: HeartbeatEvent) => void;
   onLog: (ev: LogEventPayload) => void;
   onPong: (ev: PongEvent) => void;
+  onCapabilities?: (ev: CapabilitiesChangedPayload) => void;
+  onVfsStatus?: (ev: VfsStatusPayload) => void;
+  onSaveEvent?: (ev: SaveEventPayload) => void;
+  onFault?: (ev: CoreFaultPayload) => void;
   onResync?: (ev: UiResyncPayload) => void;
 }
 

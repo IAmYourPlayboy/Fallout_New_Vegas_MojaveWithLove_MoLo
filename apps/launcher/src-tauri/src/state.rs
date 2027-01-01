@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use tokio::sync::Mutex;
 
+use crate::bridges::activity_source::IpcBridgeActivitySource;
 use crate::config::{default_data_dir, load_config};
 use crate::discovery::GameInstallation;
 use crate::fos::{default_saves_dir, FosActivitySource};
@@ -22,6 +23,7 @@ pub struct AppState {
     pub in_game: Arc<AtomicBool>,
     pub edition_wire: Arc<AtomicU8>,
     pub fos_source: Arc<FosActivitySource>,
+    pub bridge_activity: Arc<IpcBridgeActivitySource<FosActivitySource>>,
     pub exit_state: Arc<AtomicU8>,
     pub pow_cancel: Arc<AtomicBool>,
     pub guard: Arc<Mutex<LaunchGuard>>,
@@ -46,12 +48,17 @@ impl AppState {
             default_saves_dir(),
             initial_enc,
         ));
+        let bridge_activity = Arc::new(IpcBridgeActivitySource::new(
+            Arc::clone(&fos_source),
+            Arc::clone(&edition_wire),
+        ));
         Self {
             data_dir,
             config_mu: StdMutex::new(()),
             in_game,
             edition_wire,
             fos_source,
+            bridge_activity,
             exit_state: Arc::new(AtomicU8::new(EXIT_RUNNING)),
             pow_cancel: Arc::new(AtomicBool::new(false)),
             guard: Arc::new(Mutex::new(LaunchGuard::new())),

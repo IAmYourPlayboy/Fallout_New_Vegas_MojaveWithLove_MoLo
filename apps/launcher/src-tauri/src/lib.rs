@@ -1,3 +1,4 @@
+pub mod bridges;
 pub mod commands;
 pub mod config;
 pub mod discovery;
@@ -48,11 +49,11 @@ pub fn run() {
             let initial_social = load_config(&st.data_dir)
                 .map(|c| c.social)
                 .unwrap_or_default();
-            let fos_arc = Arc::clone(&st.fos_source);
+            let activity_arc = Arc::clone(&st.bridge_activity);
             let net_cfg = NetActorConfig::production(
                 st.data_dir.clone(),
                 initial_social,
-                fos_arc,
+                activity_arc,
                 Arc::clone(&st.pow_cancel),
             );
             let net_handle = tauri::async_runtime::block_on(async { spawn_net_actor(net_cfg) });

@@ -54,6 +54,16 @@ const INITIAL_BRIDGE: BridgeSnapshot = {
   heartbeat_count: 0,
   last_uptime_ms: null,
   logs: [],
+  capabilities: {
+    phase2_ready: false,
+    xnvse_active: false,
+    main_loop_tick: false,
+    vfs_active: false,
+  },
+  vfs_status: null,
+  plugin_statuses: [],
+  save_events: [],
+  faults: [],
 };
 
 export function useMoLoBridge(): UseMoLoBridgeResult {
@@ -113,7 +123,7 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
       if (evRev === undefined || evRev === 0) {
         return true;
       }
-      if (evRev < stateRevRef.current) {
+      if (evRev <= stateRevRef.current) {
         return false;
       }
       stateRevRef.current = evRev;
@@ -127,13 +137,24 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
             return;
           }
           const snapRev = snap.state_rev ?? 0;
-          if (snapRev >= stateRevRef.current || !receivedLiveEvent) {
+          if (snapRev > stateRevRef.current || !receivedLiveEvent) {
             stateRevRef.current = Math.max(stateRevRef.current, snapRev);
             setBridge(snap);
           }
         })
         .catch(() => {});
     };
+
+    const onWindowFocus = () => {
+      syncSnapshot();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncSnapshot();
+      }
+    };
+    window.addEventListener("focus", onWindowFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     void subscribeBridgeEvents({
       onStatus: (ev) => {
@@ -184,6 +205,34 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         receivedLiveEvent = true;
         appendPingSample(pong.nonce, pong.rtt_ms);
       },
+      onCapabilities: (ev) => {
+        receivedLiveEvent = true;
+        setBridge((prev) => ({
+          ...prev,
+          capabilities: ev.capabilities,
+        }));
+      },
+      onVfsStatus: (vfs) => {
+        receivedLiveEvent = true;
+        setBridge((prev) => ({
+          ...prev,
+          vfs_status: vfs,
+        }));
+      },
+      onSaveEvent: (sev) => {
+        receivedLiveEvent = true;
+        setBridge((prev) => ({
+          ...prev,
+          save_events: [...(prev.save_events ?? []).slice(-31), sev],
+        }));
+      },
+      onFault: (fault) => {
+        receivedLiveEvent = true;
+        setBridge((prev) => ({
+          ...prev,
+          faults: [...(prev.faults ?? []).slice(-31), fault],
+        }));
+      },
       onResync: (ev) => {
         if (ev.bridge_state_rev > stateRevRef.current) {
           syncSnapshot();
@@ -202,6 +251,8 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
 
     return () => {
       active = false;
+      window.removeEventListener("focus", onWindowFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (unlisten) {
         unlisten();
       }

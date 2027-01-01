@@ -7,6 +7,8 @@ import type {
   BridgeListeners,
   BridgeSnapshot,
   BridgeStatusEvent,
+  CapabilitiesChangedPayload,
+  CoreFaultPayload,
   CoreHelloPayload,
   CreateProfileRequest,
   GameIniSettings,
@@ -21,8 +23,10 @@ import type {
   PluginEntry,
   PongEvent,
   ProfilesState,
+  SaveEventPayload,
   UiResyncPayload,
   UpdateProfileRequest,
+  VfsStatusPayload,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -209,6 +213,12 @@ export async function subscribeBridgeEvents(
     listen<HeartbeatEvent>("bridge:heartbeat", (e) => listeners.onHeartbeat(e.payload)),
     listen<LogEventPayload>("bridge:log", (e) => listeners.onLog(e.payload)),
     listen<PongEvent>("bridge:pong", (e) => listeners.onPong(e.payload)),
+    listen<CapabilitiesChangedPayload>("bridge:capabilities", (e) =>
+      listeners.onCapabilities?.(e.payload),
+    ),
+    listen<VfsStatusPayload>("bridge:vfs_status", (e) => listeners.onVfsStatus?.(e.payload)),
+    listen<SaveEventPayload>("bridge:save_event", (e) => listeners.onSaveEvent?.(e.payload)),
+    listen<CoreFaultPayload>("bridge:fault", (e) => listeners.onFault?.(e.payload)),
     listen<UiResyncPayload>("ui:resync", (e) => listeners.onResync?.(e.payload)),
   ]);
   return () => {
