@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use molo_launcher_lib::bridges::plugins_manifest::{
     compute_file_sha256_hex, is_valid_plugin_id, load_plugin_manifest_file,
+    parse_and_validate_manifest_str,
 };
 
 fn usage() {
@@ -97,12 +98,20 @@ fn main() -> ExitCode {
 
     match args[1].as_str() {
         "validate-manifest" => {
-            if args.len() != 3 {
+            if args.len() != 3 && args.len() != 4 {
                 usage();
                 return ExitCode::from(2);
             }
             let path = PathBuf::from(&args[2]);
-            match load_plugin_manifest_file(&path) {
+            let check_files = args.get(3).is_some_and(|a| a == "--check-files");
+            let res = if check_files {
+                load_plugin_manifest_file(&path)
+            } else {
+                fs::read_to_string(&path)
+                    .map_err(molo_launcher_lib::error::MoLoError::from)
+                    .and_then(|raw| parse_and_validate_manifest_str(&raw, None))
+            };
+            match res {
                 Ok(m) => {
                     println!(
                         "OK: id={} version={} tier={} api_version={} priority={} caps={}",

@@ -1,0 +1,14 @@
+id = "hello_molo_plugin"
+version = "0.4.0"
+api_version = 1
+min_core_version = "0.4.0"
+tier = "native-x86"
+entry = "hello_molo_plugin.dll"
+priority = 100
+supported_editions = ["SteamPCR", "SteamWW", "GOG", "Epic"]
+dependencies = []
+conflicts = []
+requires_capabilities = []
+capabilities = ["log", "ipc", "pattern_scan", "hooks_mid", "bridge_query"]
+tick_budget_us = 250
+ipc_rate_limit_per_sec = 20

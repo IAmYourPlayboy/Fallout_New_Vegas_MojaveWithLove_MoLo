@@ -225,13 +225,23 @@ if(MSVC)
     target_compile_options(molo_test_dummy_plugin PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
 endif()
 
+add_library(hello_molo_plugin SHARED
+    ../examples/hello_molo_plugin/plugin.cpp
+)
+target_include_directories(hello_molo_plugin PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+if(MSVC)
+    target_compile_options(hello_molo_plugin PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
+endif()
+
 add_executable(molo_sdk_tests
     tests/test_c11_abi.c
     tests/test_cabi_sdk.cpp
     tests/test_hook_slab.cpp
     tests/test_xnvse_shim.cpp
 )
-add_dependencies(molo_sdk_tests molo_test_dummy_plugin molo_xnvse_shim)
+add_dependencies(molo_sdk_tests molo_test_dummy_plugin molo_xnvse_shim hello_molo_plugin molo-bootstrap-x86)
 
 target_link_libraries(molo_sdk_tests PRIVATE
     molo_core_lib
@@ -281,3 +291,4 @@ add_test(NAME d4_wx_slab_quota_chaining COMMAND molo_sdk_tests "[d4_wx_slab_quot
 add_test(NAME d5_anti_toctou COMMAND molo_sdk_tests "[d5_anti_toctou]")
 add_test(NAME d6_tick_budget_watchdog COMMAND molo_sdk_tests "[d6_tick_budget_watchdog]")
 add_test(NAME test_xnvse_shim COMMAND molo_sdk_tests "[test_xnvse_shim]")
+add_test(NAME c1_out_of_proc_av_quarantine COMMAND molo_sdk_tests "[c1_out_of_proc_av_quarantine]")

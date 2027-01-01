@@ -166,38 +166,49 @@ public:
         }
         g_api_ = api;
         try {
-            g_instance_ = std::make_unique<PluginClass>();
+            if (g_instance_ != nullptr) {
+                delete g_instance_;
+                g_instance_ = nullptr;
+            }
+            g_instance_ = new PluginClass();
             return g_instance_->Init(*api, *host);
         } catch (const std::exception& e) {
             SafeLog(api, "error", e.what());
-            g_instance_.reset();
+            delete g_instance_;
+            g_instance_ = nullptr;
             return MOLO_ERR_EXCEPTION;
         } catch (...) {
             SafeLog(api, "error", "Unhandled non-standard C++ exception in MoLoPlugin_Init");
-            g_instance_.reset();
+            delete g_instance_;
+            g_instance_ = nullptr;
             return MOLO_ERR_EXCEPTION;
         }
     }
 
     static void Shutdown() noexcept {
         try {
-            if (g_instance_) {
+            if (g_instance_ != nullptr) {
                 g_instance_->Shutdown();
-                g_instance_.reset();
+                delete g_instance_;
+                g_instance_ = nullptr;
             }
         } catch (const std::exception& e) {
             SafeLog(g_api_, "error", e.what());
-            g_instance_.reset();
+            delete g_instance_;
+            g_instance_ = nullptr;
         } catch (...) {
             SafeLog(g_api_, "error", "Unhandled non-standard C++ exception in MoLoPlugin_Shutdown");
-            g_instance_.reset();
+            delete g_instance_;
+            g_instance_ = nullptr;
         }
         g_api_ = nullptr;
     }
 
 private:
     static inline const MoLoHostApiV1* g_api_ = nullptr;
-    static inline std::unique_ptr<PluginClass> g_instance_{};
+    // Immortal raw pointer: intentionally NEVER destroyed during DLL_PROCESS_DETACH atexit
+    // (prevents loader-lock deadlocks or callbacks into torn-down host after quarantine).
+    static inline PluginClass* g_instance_ = nullptr;
 };
 
 }  // namespace molo::sdk

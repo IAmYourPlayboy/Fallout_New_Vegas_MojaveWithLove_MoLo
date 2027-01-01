@@ -327,6 +327,7 @@ void ModuleHost::AttachAll(const CoreConfig& cfg) {
                     entries_[i].status = "failed";
                     entries_[i].attached = false;
                 } else if (r.attached) {
+                    entries_[i].info = mod_ptr->GetInfo();
                     entries_[i].status = "active";
                     entries_[i].attached = true;
                 } else {
