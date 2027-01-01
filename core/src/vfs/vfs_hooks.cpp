@@ -121,6 +121,17 @@ using NtSetInformationFileFn = NTSTATUS(NTAPI*)(
     ULONG Length,
     ULONG FileInformationClass);
 
+using NtReadFileFn = NTSTATUS(NTAPI*)(
+    HANDLE FileHandle,
+    HANDLE Event,
+    PIO_APC_ROUTINE ApcRoutine,
+    PVOID ApcContext,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    PVOID Buffer,
+    ULONG Length,
+    PLARGE_INTEGER ByteOffset,
+    PULONG Key);
+
 using NtCloseFn = NTSTATUS(NTAPI*)(HANDLE Handle);
 
 struct PreFoldedLayer {
@@ -235,6 +246,7 @@ std::atomic<NtQueryFullAttributesFileFn> g_orig_NtQueryFullAttributesFile{nullpt
 std::atomic<NtQueryDirectoryFileFn> g_orig_NtQueryDirectoryFile{nullptr};
 std::atomic<NtQueryDirectoryFileExFn> g_orig_NtQueryDirectoryFileEx{nullptr};
 std::atomic<NtSetInformationFileFn> g_orig_NtSetInformationFile{nullptr};
+std::atomic<NtReadFileFn> g_orig_NtReadFile{nullptr};
 std::atomic<NtCloseFn> g_orig_NtClose{nullptr};
 
 std::atomic<ImmortalVfsRuntime*> g_runtime{nullptr};
@@ -1804,6 +1816,526 @@ NTSTATUS SehReadDispositionPod(
     }
 }
 
+// POD-only SEH helper to parse FileRenameInformation (10) / FileRenameInformationEx (65) header.
+NTSTATUS SehReadRenameHeaderPod(
+    const void* buf,
+    ULONG len,
+    ULONG info_class,
+    bool* out_replace_if_exists,
+    ULONG* out_raw_flags,
+    HANDLE* out_root_dir,
+    const wchar_t** out_name_ptr,
+    ULONG* out_name_bytes) noexcept {
+    if (buf == nullptr) {
+        return kStatusAccessViolation;
+    }
+    __try {
+        // 32-bit x86 FILE_RENAME_INFORMATION layout: 4B flags/replace + 4B RootDirectory + 4B FileNameLength + WCHAR[]
+        constexpr ULONG kHdrSize = 12;
+        if (len < kHdrSize) {
+            return kStatusInfoLengthMismatch;
+        }
+        const auto* raw = static_cast<const uint8_t*>(buf);
+        ULONG flags = 0;
+        std::memcpy(&flags, raw, 4);
+        HANDLE root = nullptr;
+        std::memcpy(&root, raw + 4, sizeof(HANDLE));
+        ULONG fname_len = 0;
+        std::memcpy(&fname_len, raw + 8, 4);
+
+        if (fname_len == 0 || (fname_len & 1U) != 0 || fname_len > len - kHdrSize) {
+            return kStatusInfoLengthMismatch;
+        }
+
+        *out_raw_flags = flags;
+        *out_replace_if_exists = (info_class == 65) ? ((flags & 0x1U) != 0) : ((flags & 0xFFU) != 0);
+        *out_root_dir = root;
+        *out_name_ptr = reinterpret_cast<const wchar_t*>(raw + kHdrSize);
+        *out_name_bytes = fname_len;
+        return kStatusSuccess;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kStatusAccessViolation;
+    }
+}
+
+NTSTATUS ReadAllFromHandleAtZero(HANDLE file_h, std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    const auto nt_read = g_orig_NtReadFile.load(std::memory_order_acquire);
+    if (nt_read == nullptr) {
+        return kStatusAccessDenied;
+    }
+    uint8_t chunk[65536];
+    LARGE_INTEGER offset{};
+    offset.QuadPart = 0;
+    for (;;) {
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS st = nt_read(
+            file_h, nullptr, nullptr, nullptr, &iosb, chunk, sizeof(chunk), &offset, nullptr);
+        if (st == static_cast<NTSTATUS>(0xC0000011L)) {  // STATUS_END_OF_FILE
+            break;
+        }
+        if (!NT_SUCCESS(st)) {
+            return st;
+        }
+        const size_t got = static_cast<size_t>(iosb.Information);
+        if (got == 0) {
+            break;
+        }
+        out_bytes.insert(out_bytes.end(), chunk, chunk + got);
+        offset.QuadPart += static_cast<LONGLONG>(got);
+    }
+    return kStatusSuccess;
+}
+
+NTSTATUS CopySourceToDestinationFile(
+    HANDLE file_h,
+    bool has_read_data,
+    std::wstring_view src_physical_nt,
+    std::wstring_view dst_physical_nt,
+    bool replace_if_exists,
+    bool* out_created_new_dst) {
+    ReentrancyGuard guard;
+    const bool dst_existed = QueryPhysicalAttrsRaw(dst_physical_nt);
+    if (out_created_new_dst != nullptr) {
+        *out_created_new_dst = !dst_existed;
+    }
+    if (!replace_if_exists && dst_existed) {
+        return kStatusObjectNameCollision;
+    }
+
+    std::vector<uint8_t> data;
+    NTSTATUS read_st = kStatusAccessDenied;
+    if (has_read_data && file_h != nullptr) {
+        read_st = ReadAllFromHandleAtZero(file_h, data);
+    }
+    if (!NT_SUCCESS(read_st) && !src_physical_nt.empty()) {
+        const std::wstring src_w = Win32FromNtPath(src_physical_nt);
+        HANDLE reopen = ::CreateFileW(
+            src_w.c_str(), FILE_READ_DATA | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (reopen != INVALID_HANDLE_VALUE) {
+            read_st = ReadAllFromHandleAtZero(reopen, data);
+            ::CloseHandle(reopen);
+        }
+    }
+    if (!NT_SUCCESS(read_st)) {
+        return read_st;
+    }
+
+    EnsureParentDirsForNtFile(dst_physical_nt);
+    const std::wstring dst_w = Win32FromNtPath(dst_physical_nt);
+    const uint64_t seq = g_cow_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::wstring tmp_w = dst_w + L".molo_ren_" + std::to_wstring(::GetCurrentThreadId()) +
+                               L"_" + std::to_wstring(seq) + L".tmp";
+
+    HANDLE out_h = ::CreateFileW(
+        tmp_w.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out_h == INVALID_HANDLE_VALUE) {
+        return kStatusAccessDenied;
+    }
+    size_t written_total = 0;
+    bool write_ok = true;
+    while (written_total < data.size()) {
+        DWORD chunk_w = 0;
+        const DWORD to_write =
+            static_cast<DWORD>(std::min<size_t>(data.size() - written_total, 65536));
+        if (::WriteFile(out_h, data.data() + written_total, to_write, &chunk_w, nullptr) == FALSE ||
+            chunk_w == 0) {
+            write_ok = false;
+            break;
+        }
+        written_total += chunk_w;
+    }
+    ::CloseHandle(out_h);
+    if (!write_ok) {
+        ::DeleteFileW(tmp_w.c_str());
+        return kStatusAccessDenied;
+    }
+
+    const DWORD move_flags =
+        MOVEFILE_WRITE_THROUGH | (replace_if_exists ? MOVEFILE_REPLACE_EXISTING : 0U);
+    if (::MoveFileExW(tmp_w.c_str(), dst_w.c_str(), move_flags) == FALSE) {
+        const DWORD err = ::GetLastError();
+        ::DeleteFileW(tmp_w.c_str());
+        return (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)
+                   ? kStatusObjectNameCollision
+                   : kStatusAccessDenied;
+    }
+    return kStatusSuccess;
+}
+
+NTSTATUS ForwardFreshRenameWithNullRoot(
+    HANDLE file_h,
+    PIO_STATUS_BLOCK iosb,
+    ULONG info_class,
+    ULONG raw_flags,
+    std::wstring_view target_nt) {
+    if (g_sim_cross_volume.load(std::memory_order_acquire)) {
+        return kStatusNotSameDevice;
+    }
+    const auto orig = g_orig_NtSetInformationFile.load(std::memory_order_acquire);
+    const uint32_t fname_bytes = static_cast<uint32_t>(target_nt.size() * sizeof(wchar_t));
+    std::vector<uint8_t> fresh(12 + fname_bytes, 0);
+    std::memcpy(fresh.data(), &raw_flags, 4);
+    // RootDirectory (bytes 4..7) stays nullptr (0)!
+    std::memcpy(fresh.data() + 8, &fname_bytes, 4);
+    std::memcpy(fresh.data() + 12, target_nt.data(), fname_bytes);
+    return orig(file_h, iosb, fresh.data(), static_cast<ULONG>(fresh.size()), info_class);
+}
+
+NTSTATUS DeleteSourceViaFileDisposition(HANDLE file_h) {
+    if (g_sim_cross_vol_src_del_fail.load(std::memory_order_acquire)) {
+        return kStatusAccessDenied;
+    }
+    const auto orig = g_orig_NtSetInformationFile.load(std::memory_order_acquire);
+    IO_STATUS_BLOCK iosb{};
+    uint8_t del_true = 1;
+    return orig(file_h, &iosb, &del_true, sizeof(del_true), 13);
+}
+
+NTSTATUS HandleFileRename(
+    ImmortalVfsRuntime& rt,
+    HANDLE FileHandle,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    PVOID FileInformation,
+    ULONG Length,
+    ULONG FileInformationClass) {
+    const auto orig = g_orig_NtSetInformationFile.load(std::memory_order_acquire);
+
+    bool replace_if_exists = false;
+    ULONG raw_flags = 0;
+    HANDLE target_root_dir = nullptr;
+    const wchar_t* target_name_ptr = nullptr;
+    ULONG target_name_bytes = 0;
+    const NTSTATUS hdr_st = SehReadRenameHeaderPod(
+        FileInformation, Length, FileInformationClass, &replace_if_exists, &raw_flags,
+        &target_root_dir, &target_name_ptr, &target_name_bytes);
+    if (!NT_SUCCESS(hdr_st)) {
+        return hdr_st;
+    }
+
+    // Copy target filename out of user buffer under POD SEH into local UNICODE_STRING
+    if (target_name_bytes / sizeof(wchar_t) >= kMaxVfsPathChars) {
+        return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    }
+    wchar_t target_name_copy[kMaxVfsPathChars]{};
+    if (!SehWriteDirBufferPod(target_name_copy, target_name_ptr, target_name_bytes, nullptr, 0)) {
+        return kStatusAccessViolation;
+    }
+    UNICODE_STRING dst_u{};
+    dst_u.Buffer = target_name_copy;
+    dst_u.Length = static_cast<USHORT>(target_name_bytes);
+    dst_u.MaximumLength = static_cast<USHORT>(target_name_bytes + sizeof(wchar_t));
+
+    wchar_t dst_folded_buf[kMaxVfsPathChars]{};
+    size_t dst_folded_len = 0;
+    if (!NormalizeAndFoldNtPath(
+            target_root_dir, &dst_u, dst_folded_buf, dst_folded_len, &LookupHandleRootDir)) {
+        return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    }
+    const std::wstring_view dst_folded(dst_folded_buf, dst_folded_len);
+    std::wstring_view dst_rel;
+    const Zone dst_zone = rt.zones.Classify(dst_folded, dst_rel);
+
+    // Snapshot source handle state under shared srwlock
+    bool src_tracked = false;
+    bool src_is_protected = false;
+    bool src_is_overwrite = false;
+    bool src_is_dir = false;
+    bool src_req_delete = false;
+    bool src_has_read_data = false;
+    Zone src_zone = Zone::Passthrough;
+    Zone src_vzone = Zone::Passthrough;
+    std::wstring src_vrel;
+    std::wstring src_physical_nt;
+    OverwritePathState* src_ow_state = nullptr;
+
+    {
+        ::AcquireSRWLockShared(&rt.srwlock);
+        const auto it = rt.handle_table.find(FileHandle);
+        if (it != rt.handle_table.end()) {
+            src_tracked = true;
+            src_is_protected = it->second.is_protected;
+            src_is_overwrite = it->second.is_overwrite;
+            src_is_dir = it->second.is_directory;
+            src_req_delete = it->second.requested_delete;
+            src_has_read_data = it->second.has_read_data;
+            src_zone = it->second.zone;
+            src_vzone = it->second.virtual_zone;
+            src_vrel = it->second.folded_virtual_rel;
+            src_physical_nt = it->second.physical_nt;
+            src_ow_state = it->second.ow_state;
+        }
+        ::ReleaseSRWLockShared(&rt.srwlock);
+    }
+
+    // If neither src nor dst touches any VFS zone -> passthrough!
+    if (!src_tracked && dst_zone == Zone::Passthrough) {
+        return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    }
+
+    // Passive Saves\ rename (e.g. Save9.fos.tmp -> Save9.fos): pass directly & emit save.event("renamed")
+    if (dst_zone == Zone::SavesPassive && (!src_tracked || src_zone == Zone::SavesPassive)) {
+        const NTSTATUS st =
+            orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+        if (NT_SUCCESS(st) && !dst_rel.empty() && !IsIgnoredSaveSuffix(dst_rel)) {
+            PushSaveEvent(rt, "renamed", dst_folded);
+        }
+        return st;
+    }
+
+    // Resolve src physical path if src was an untracked passthrough handle (Case 1: %TEMP% -> Data\)
+    if (!src_tracked) {
+        ReentrancyGuard guard;
+        if (::GetFileType(FileHandle) == FILE_TYPE_DISK) {
+            wchar_t final_buf[kMaxVfsPathChars]{};
+            const DWORD flen = ::GetFinalPathNameByHandleW(
+                FileHandle, final_buf, static_cast<DWORD>(kMaxVfsPathChars), VOLUME_NAME_DOS);
+            if (flen > 0 && flen < kMaxVfsPathChars) {
+                wchar_t norm_src[kMaxVfsPathChars]{};
+                size_t norm_len = 0;
+                if (NormalizeWin32ToFoldedNtPath({final_buf, flen}, norm_src, norm_len)) {
+                    src_physical_nt.assign(norm_src, norm_len);
+                }
+            }
+        }
+        ULONG src_attrs = 0;
+        if (!src_physical_nt.empty() && QueryPhysicalAttrsRaw(src_physical_nt, &src_attrs)) {
+            src_is_dir = (src_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        }
+        src_has_read_data = true;
+    }
+
+    const bool same_virtual_path =
+        (IsProtectedZone(src_vzone) && src_vzone == dst_zone && src_vrel == dst_rel);
+
+    // Merged VFS ReplaceIfExists collision check for protected destination zones
+    if (IsProtectedZone(dst_zone) && !replace_if_exists && !same_virtual_path &&
+        !IsWhitedOut(rt, dst_zone, dst_rel)) {
+        const ResolvedTarget existing_dst =
+            ResolveVirtualProtectedPath(rt, dst_zone, dst_rel, /*allow_virtual_backing_dir=*/false);
+        if (existing_dst.kind != ResolvedKind::NotFound) {
+            return kStatusObjectNameCollision;
+        }
+    }
+
+    // Case 2 & Case 3: src is in protected read-only lower layer
+    if (src_is_protected) {
+        if (src_is_dir) {
+            return kStatusAccessDenied;
+        }
+        if (!src_req_delete) {
+            return kStatusAccessDenied;
+        }
+        if (same_virtual_path) {
+            if (IoStatusBlock != nullptr) {
+                (void)SehWriteDirBufferPod(nullptr, nullptr, 0, IoStatusBlock, kStatusSuccess);
+            }
+            return kStatusSuccess;
+        }
+
+        const std::wstring target_nt =
+            IsProtectedZone(dst_zone) ? BuildOverwriteNtPath(rt, dst_zone, dst_rel)
+                                      : std::wstring(dst_folded);
+        const NTSTATUS cp_st = CopySourceToDestinationFile(
+            FileHandle, src_has_read_data, src_physical_nt, target_nt, replace_if_exists, nullptr);
+        if (!NT_SUCCESS(cp_st)) {
+            return cp_st;
+        }
+        if (IsProtectedZone(dst_zone)) {
+            ClearWhiteout(rt, dst_zone, dst_rel);
+        }
+        AddWhiteout(rt, src_vzone, src_vrel);
+        if (IoStatusBlock != nullptr) {
+            (void)SehWriteDirBufferPod(nullptr, nullptr, 0, IoStatusBlock, kStatusSuccess);
+        }
+        return kStatusSuccess;
+    }
+
+    // Case 1: src is outside protected zones (%TEMP%) -> dst is inside protected zone
+    if (!src_is_overwrite && IsProtectedZone(dst_zone)) {
+        const std::wstring target_nt = BuildOverwriteNtPath(rt, dst_zone, dst_rel);
+        EnsureParentDirsForNtFile(target_nt);
+
+        NTSTATUS st = ForwardFreshRenameWithNullRoot(
+            FileHandle, IoStatusBlock, FileInformationClass, raw_flags, target_nt);
+        if (st == kStatusNotSameDevice) {
+            if (src_is_dir) {
+                return kStatusNotSameDevice;
+            }
+            bool created_new_dst = false;
+            st = CopySourceToDestinationFile(
+                FileHandle, src_has_read_data, src_physical_nt, target_nt, replace_if_exists,
+                &created_new_dst);
+            if (!NT_SUCCESS(st)) {
+                return st;
+            }
+            const NTSTATUS del_st = DeleteSourceViaFileDisposition(FileHandle);
+            if (!NT_SUCCESS(del_st)) {
+                if (created_new_dst) {
+                    ReentrancyGuard guard;
+                    ::DeleteFileW(Win32FromNtPath(target_nt).c_str());
+                }
+                return del_st;
+            }
+            if (IoStatusBlock != nullptr) {
+                (void)SehWriteDirBufferPod(nullptr, nullptr, 0, IoStatusBlock, kStatusSuccess);
+            }
+            st = kStatusSuccess;
+        }
+        if (NT_SUCCESS(st)) {
+            ClearWhiteout(rt, dst_zone, dst_rel);
+        }
+        return st;
+    }
+
+    // Case 4: src is ALREADY in overwrite\ -> dst anywhere (3 OverwritePathState branches!)
+    if (src_is_overwrite) {
+        if (same_virtual_path) {
+            if (IoStatusBlock != nullptr) {
+                (void)SehWriteDirBufferPod(nullptr, nullptr, 0, IoStatusBlock, kStatusSuccess);
+            }
+            return kStatusSuccess;
+        }
+
+        const bool dst_in_ow = IsProtectedZone(dst_zone) || dst_zone == Zone::Overwrite;
+        const std::wstring target_nt =
+            IsProtectedZone(dst_zone) ? BuildOverwriteNtPath(rt, dst_zone, dst_rel)
+                                      : std::wstring(dst_folded);
+        if (dst_in_ow) {
+            EnsureParentDirsForNtFile(target_nt);
+        }
+
+        NTSTATUS st = ForwardFreshRenameWithNullRoot(
+            FileHandle, IoStatusBlock, FileInformationClass, raw_flags, target_nt);
+
+        if (NT_SUCCESS(st)) {
+            if (IsProtectedZone(dst_zone)) {
+                ClearWhiteout(rt, dst_zone, dst_rel);
+            }
+            if (IsProtectedZone(src_vzone) && !same_virtual_path &&
+                DoesLowerLayerExist(rt, src_vzone, src_vrel)) {
+                AddWhiteout(rt, src_vzone, src_vrel);
+            }
+
+            // Update OverwritePathState under exclusive srwlock (Branches 1 & 2)
+            wchar_t new_ow_folded[kMaxVfsPathChars]{};
+            size_t new_ow_len = 0;
+            const bool have_new_key =
+                dst_in_ow &&
+                NormalizeWin32ToFoldedNtPath(Win32FromNtPath(target_nt), new_ow_folded, new_ow_len);
+
+            ::AcquireSRWLockExclusive(&rt.srwlock);
+            const auto h_it = rt.handle_table.find(FileHandle);
+            if (dst_in_ow && have_new_key) {
+                // Branch 1: same-volume inside overwrite\ -> migrate path-table key & folded_path preserving open_count
+                if (src_ow_state != nullptr) {
+                    const std::wstring old_key(
+                        src_ow_state->folded_path, src_ow_state->folded_len);
+                    const auto old_it = rt.ow_path_map.find(old_key);
+                    if (old_it != rt.ow_path_map.end() && old_it->second == src_ow_state) {
+                        rt.ow_path_map.erase(old_it);
+                    }
+                    std::wmemcpy(src_ow_state->folded_path, new_ow_folded, new_ow_len);
+                    src_ow_state->folded_path[new_ow_len] = L'\0';
+                    src_ow_state->folded_len = new_ow_len;
+                    rt.ow_path_map[std::wstring(new_ow_folded, new_ow_len)] = src_ow_state;
+                }
+                if (h_it != rt.handle_table.end()) {
+                    h_it->second.physical_nt = target_nt;
+                    h_it->second.folded_virtual_nt.assign(dst_folded);
+                    if (IsProtectedZone(dst_zone)) {
+                        h_it->second.virtual_zone = dst_zone;
+                        h_it->second.folded_virtual_rel.assign(dst_rel);
+                    } else {
+                        Zone sh_z = Zone::Passthrough;
+                        std::wstring_view sh_r;
+                        if (ParseOverwriteRel(dst_rel, sh_z, sh_r)) {
+                            h_it->second.virtual_zone = sh_z;
+                            h_it->second.folded_virtual_rel.assign(sh_r);
+                        }
+                    }
+                }
+            } else {
+                // Branch 2: same-volume outside overwrite\ (%TEMP%\...) -> remove key from overwrite map & detach slot!
+                if (src_ow_state != nullptr) {
+                    const std::wstring old_key(
+                        src_ow_state->folded_path, src_ow_state->folded_len);
+                    const auto old_it = rt.ow_path_map.find(old_key);
+                    if (old_it != rt.ow_path_map.end() && old_it->second == src_ow_state) {
+                        rt.ow_path_map.erase(old_it);
+                    }
+                    if (src_ow_state->open_count > 0) {
+                        src_ow_state->open_count -= 1;
+                    }
+                    if (src_ow_state->open_count == 0) {
+                        rt.ow_pool.Release(src_ow_state);
+                    }
+                }
+                if (h_it != rt.handle_table.end()) {
+                    h_it->second.is_overwrite = false;
+                    h_it->second.ow_state = nullptr;
+                    h_it->second.physical_nt = target_nt;
+                    h_it->second.folded_virtual_nt.assign(dst_folded);
+                    h_it->second.zone = dst_zone;
+                    h_it->second.virtual_zone = Zone::Passthrough;
+                    h_it->second.folded_virtual_rel.clear();
+                }
+            }
+            ::ReleaseSRWLockExclusive(&rt.srwlock);
+            return st;
+        }
+
+        // Branch 3: cross-volume STATUS_NOT_SAME_DEVICE (copy from ByteOffset=0 + delete src + safe rollback!)
+        if (st == kStatusNotSameDevice) {
+            if (src_is_dir) {
+                return kStatusNotSameDevice;
+            }
+            bool created_new_dst = false;
+            const NTSTATUS cp_st = CopySourceToDestinationFile(
+                FileHandle, src_has_read_data, src_physical_nt, target_nt, replace_if_exists,
+                &created_new_dst);
+            if (!NT_SUCCESS(cp_st)) {
+                return cp_st;
+            }
+            const NTSTATUS del_st = DeleteSourceViaFileDisposition(FileHandle);
+            if (!NT_SUCCESS(del_st)) {
+                // Safe rollback: delete dst ONLY if created by this call (NEVER erase pre-existing dst!)
+                if (created_new_dst) {
+                    ReentrancyGuard guard;
+                    ::DeleteFileW(Win32FromNtPath(target_nt).c_str());
+                }
+                return del_st;
+            }
+            if (IsProtectedZone(dst_zone)) {
+                ClearWhiteout(rt, dst_zone, dst_rel);
+            }
+            if (IsProtectedZone(src_vzone) && !same_virtual_path &&
+                DoesLowerLayerExist(rt, src_vzone, src_vrel)) {
+                AddWhiteout(rt, src_vzone, src_vrel);
+            }
+            // Do NOT migrate tracking to dst; keep FileHandle bound to src with whiteout_committed = true!
+            ::AcquireSRWLockExclusive(&rt.srwlock);
+            const auto h_it = rt.handle_table.find(FileHandle);
+            if (h_it != rt.handle_table.end()) {
+                h_it->second.whiteout_committed = true;
+                if (h_it->second.ow_state != nullptr) {
+                    h_it->second.ow_state->delete_pending = true;
+                }
+            }
+            ::ReleaseSRWLockExclusive(&rt.srwlock);
+            if (IoStatusBlock != nullptr) {
+                (void)SehWriteDirBufferPod(nullptr, nullptr, 0, IoStatusBlock, kStatusSuccess);
+            }
+            return kStatusSuccess;
+        }
+        return st;
+    }
+
+    return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+}
+
 NTSTATUS NTAPI DetourNtSetInformationFile(
     HANDLE FileHandle,
     PIO_STATUS_BLOCK IoStatusBlock,
@@ -1819,6 +2351,12 @@ NTSTATUS NTAPI DetourNtSetInformationFile(
     auto* rt = g_runtime.load(std::memory_order_acquire);
     if (rt == nullptr) {
         return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    }
+
+    // Hook #7b: FileRenameInformation (10) & FileRenameInformationEx (65)
+    if (FileInformationClass == 10 || FileInformationClass == 65) {
+        return HandleFileRename(
+            *rt, FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
     }
 
     // Hook #7a: FileDispositionInformation (13) & FileDispositionInformationEx (64)
@@ -2052,6 +2590,11 @@ bool InstallNtHooksOnce(ImmortalVfsRuntime& rt) {
     // Ensure TLS slot & RtlDllShutdownInProgress are initialized before any hook goes live
     (void)GetVfsTlsSlot();
     (void)IsDllShutdownInProgress();
+
+    // Resolve unhooked NtReadFile for ByteOffset=0 cross-volume rename reads (we NEVER hook NtReadFile!)
+    g_orig_NtReadFile.store(
+        reinterpret_cast<NtReadFileFn>(::GetProcAddress(ntdll, "NtReadFile")),
+        std::memory_order_release);
 
     const bool ok1 = InstallSingleHook(
         ntdll, "NtCreateFile", reinterpret_cast<void*>(&DetourNtCreateFile), g_orig_NtCreateFile,

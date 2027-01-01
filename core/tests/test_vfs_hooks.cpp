@@ -882,3 +882,273 @@ TEST_CASE("B9: 16-thread x 6250-op (100k ops) VFS stress completes with 0 leaks 
     REQUIRE(ActiveOverwritePathStateCount() == 0);
     REQUIRE((PhysicalAttrs(sb.docs_ini / L"Fallout.ini") & FILE_ATTRIBUTE_READONLY) != 0);
 }
+
+TEST_CASE("B5: Complete 2x2 non-destructive FileRenameInformation matrix, RootDirectory, and Saves rename",
+          "[b5_rename_2x2_matrix]") {
+    VfsTestSandbox sb(L"b5");
+    NtApi nt;
+
+    // Case 1: %TEMP% -> Data\ using non-null RootDirectory handle on FileRenameInformation (10)
+    {
+        const auto temp_src = sb.root / L"temp_src.txt";
+        {
+            ReentrancyGuard guard;
+            WriteBytes(temp_src, "FROM_TEMP_CASE1");
+        }
+        HANDLE dir_h = ::CreateFileW(
+            sb.game_data.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        REQUIRE(dir_h != INVALID_HANDLE_VALUE);
+
+        HANDLE src_h = ::CreateFileW(
+            temp_src.c_str(), DELETE | FILE_READ_DATA | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(src_h != INVALID_HANDLE_VALUE);
+
+        const std::wstring leaf = L"moved_from_temp.txt";
+        std::vector<uint8_t> rbuf(12 + leaf.size() * sizeof(wchar_t), 0);
+        rbuf[0] = 1;  // ReplaceIfExists = TRUE
+        std::memcpy(rbuf.data() + 4, &dir_h, sizeof(HANDLE));
+        const uint32_t flen = static_cast<uint32_t>(leaf.size() * sizeof(wchar_t));
+        std::memcpy(rbuf.data() + 8, &flen, 4);
+        std::memcpy(rbuf.data() + 12, leaf.data(), flen);
+
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS st = nt.set_info(src_h, &iosb, rbuf.data(), static_cast<ULONG>(rbuf.size()), 10);
+        REQUIRE(NT_SUCCESS(st));
+        ::CloseHandle(src_h);
+        ::CloseHandle(dir_h);
+
+        REQUIRE_FALSE(ExistsPhysical(temp_src));
+        REQUIRE_FALSE(ExistsPhysical(sb.game_data / leaf));
+        REQUIRE(ReadBytesRaw(sb.overwrite_dir / L"Data" / leaf) == "FROM_TEMP_CASE1");
+    }
+
+    // Case 2a: Self-case-rename Data\existing.txt -> Data\EXISTING.TXT MUST NOT set whiteout!
+    {
+        REQUIRE(::MoveFileExW(
+                    (sb.game_data / L"existing.txt").c_str(),
+                    (sb.game_data / L"EXISTING.TXT").c_str(), MOVEFILE_REPLACE_EXISTING) == TRUE);
+        HANDLE h = ::CreateFileW(
+            (sb.game_data / L"existing.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        ::CloseHandle(h);
+        REQUIRE(ReadBytesRaw(sb.game_data / L"existing.txt") == "LOWER_EXISTING");
+    }
+
+    // Case 2b: Data\existing.txt -> Data\renamed_b.txt copies to overwrite, whites out src, keeps physical src intact!
+    {
+        REQUIRE(::MoveFileExW(
+                    (sb.game_data / L"existing.txt").c_str(),
+                    (sb.game_data / L"renamed_b.txt").c_str(), MOVEFILE_REPLACE_EXISTING) == TRUE);
+        REQUIRE(ReadBytesRaw(sb.overwrite_dir / L"Data" / L"renamed_b.txt") == "LOWER_EXISTING");
+        REQUIRE(ReadBytesRaw(sb.game_data / L"existing.txt") == "LOWER_EXISTING");
+        REQUIRE_FALSE(ExistsPhysical(sb.game_data / L"renamed_b.txt"));
+
+        HANDLE h_old = ::CreateFileW(
+            (sb.game_data / L"existing.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h_old == INVALID_HANDLE_VALUE);
+    }
+
+    // Case 3: Data\FalloutNV.esm -> %TEMP%\backup_esm.bin
+    {
+        const auto dst_out = sb.root / L"backup_esm.bin";
+        REQUIRE(::MoveFileExW(
+                    (sb.game_data / L"FalloutNV.esm").c_str(), dst_out.c_str(),
+                    MOVEFILE_REPLACE_EXISTING) == TRUE);
+        REQUIRE(ReadBytesRaw(dst_out) == "ESM_ORIGINAL_CONTENT");
+        REQUIRE(ReadBytesRaw(sb.game_data / L"FalloutNV.esm") == "ESM_ORIGINAL_CONTENT");
+
+        HANDLE h_old = ::CreateFileW(
+            (sb.game_data / L"FalloutNV.esm").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h_old == INVALID_HANDLE_VALUE);
+    }
+
+    // ReplaceIfExists = FALSE against merged VFS lower mod layer -> collision!
+    {
+        const auto collider = sb.root / L"collider.txt";
+        {
+            ReentrancyGuard guard;
+            WriteBytes(collider, "COLLIDER");
+        }
+        REQUIRE(::MoveFileExW(collider.c_str(), (sb.game_data / L"mod_only.esp").c_str(), 0) == FALSE);
+        REQUIRE(ExistsPhysical(collider));
+    }
+
+    // Lower directory rename -> STATUS_ACCESS_DENIED
+    {
+        {
+            ReentrancyGuard guard;
+            std::error_code ec;
+            std::filesystem::create_directories(sb.game_data / L"LowerSubDir", ec);
+        }
+        REQUIRE(::MoveFileExW(
+                    (sb.game_data / L"LowerSubDir").c_str(),
+                    (sb.game_data / L"LowerSubDirRenamed").c_str(), 0) == FALSE);
+    }
+
+    // Saves\Save9.fos.tmp -> Saves\Save9.fos passes directly and emits save.event(event_kind="renamed")
+    {
+        (void)DrainPendingSaveEvents();
+        const auto tmp_save = sb.saves_dir / L"Save9.fos.tmp";
+        const auto dst_save = sb.saves_dir / L"Save9.fos";
+        HANDLE h = ::CreateFileW(
+            tmp_save.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        ::WriteFile(h, "FO3SAVEGAME", 11, &w, nullptr);
+        ::CloseHandle(h);
+        REQUIRE(DrainPendingSaveEvents().empty());
+
+        REQUIRE(::MoveFileExW(tmp_save.c_str(), dst_save.c_str(), MOVEFILE_REPLACE_EXISTING) == TRUE);
+        REQUIRE(ExistsPhysical(dst_save));
+        const auto evs = DrainPendingSaveEvents();
+        REQUIRE(evs.size() == 1);
+        REQUIRE(evs[0].event_kind == "renamed");
+        REQUIRE(evs[0].source == "vfs_ntclose");
+    }
+}
+
+TEST_CASE("B6: Case 4 OverwritePathState 3 branches + cross-volume ByteOffset=0 & safe dst rollback",
+          "[b6_cross_volume_and_case4_detach]") {
+    VfsTestSandbox sb(L"b6");
+    NtApi nt;
+
+    // Branch 1: same-volume overwrite\a -> overwrite\b with 2 open handles preserves open_count and migrates key
+    {
+        // Trigger CoW on existing.txt
+        HANDLE hCow = ::CreateFileW(
+            (sb.game_data / L"existing.txt").c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hCow != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        ::WriteFile(hCow, "OW_BRANCH1", 10, &w, nullptr);
+        ::SetEndOfFile(hCow);
+        ::CloseHandle(hCow);
+
+        HANDLE hA = ::CreateFileW(
+            (sb.game_data / L"existing.txt").c_str(), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE hB = ::CreateFileW(
+            (sb.game_data / L"existing.txt").c_str(), FILE_READ_DATA | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hA != INVALID_HANDLE_VALUE);
+        REQUIRE(hB != INVALID_HANDLE_VALUE);
+        REQUIRE(ActiveOverwritePathStateCount() == 1);
+
+        const std::wstring dst_nt = ToNtPath(sb.game_data / L"branch1_moved.txt");
+        std::vector<uint8_t> rbuf(12 + dst_nt.size() * sizeof(wchar_t), 0);
+        const uint32_t flags = 0x1;  // FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+        std::memcpy(rbuf.data(), &flags, 4);
+        const uint32_t flen = static_cast<uint32_t>(dst_nt.size() * sizeof(wchar_t));
+        std::memcpy(rbuf.data() + 8, &flen, 4);
+        std::memcpy(rbuf.data() + 12, dst_nt.data(), flen);
+
+        IO_STATUS_BLOCK iosb{};
+        REQUIRE(NT_SUCCESS(nt.set_info(hA, &iosb, rbuf.data(), static_cast<ULONG>(rbuf.size()), 65)));
+        REQUIRE(ActiveOverwritePathStateCount() == 1);
+        ::CloseHandle(hA);
+        REQUIRE(ActiveOverwritePathStateCount() == 1);
+        ::CloseHandle(hB);
+        REQUIRE(ActiveOverwritePathStateCount() == 0);
+        REQUIRE(ReadBytesRaw(sb.overwrite_dir / L"Data" / L"branch1_moved.txt") == "OW_BRANCH1");
+        // Lower existing.txt must be whited out
+        REQUIRE(::CreateFileW(
+                    (sb.game_data / L"existing.txt").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) == INVALID_HANDLE_VALUE);
+    }
+
+    // Branch 2: same-volume overwrite\a -> %TEMP%\detached.txt detaches slot and removes key from overwrite map
+    {
+        HANDLE hNew = ::CreateFileW(
+            (sb.game_data / L"detach_me.txt").c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hNew != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        ::WriteFile(hNew, "DETACHED_DATA", 13, &w, nullptr);
+        ::CloseHandle(hNew);
+
+        const auto dst_temp = sb.root / L"detached_out.txt";
+        REQUIRE(::MoveFileExW(
+                    (sb.game_data / L"detach_me.txt").c_str(), dst_temp.c_str(),
+                    MOVEFILE_REPLACE_EXISTING) == TRUE);
+        REQUIRE(ActiveOverwritePathStateCount() == 0);
+        REQUIRE(ReadBytesRaw(dst_temp) == "DETACHED_DATA");
+
+        // Recreate detach_me.txt -> fresh OverwritePathState, deleting it must NOT touch detached_out.txt!
+        HANDLE hRec = ::CreateFileW(
+            (sb.game_data / L"detach_me.txt").c_str(), GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+            FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        REQUIRE(hRec != INVALID_HANDLE_VALUE);
+        ::CloseHandle(hRec);
+        REQUIRE(ActiveOverwritePathStateCount() == 0);
+        REQUIRE(ReadBytesRaw(dst_temp) == "DETACHED_DATA");
+    }
+
+    // Branch 3 (Review Focus #2): cross-volume STATUS_NOT_SAME_DEVICE + ByteOffset=0 + safe rollback of existing dst!
+    {
+        const auto preexisting_dst = sb.root / L"preexisting_dst.txt";
+        {
+            ReentrancyGuard guard;
+            WriteBytes(preexisting_dst, "KEEP_ME_SAFE");
+        }
+        // CoW FalloutNV.esm into overwrite
+        HANDLE hCow = ::CreateFileW(
+            (sb.game_data / L"FalloutNV.esm").c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hCow != INVALID_HANDLE_VALUE);
+        ::CloseHandle(hCow);
+
+        SetSimulateCrossVolumeRenameForTest(true);
+        SetSimulateCrossVolumeSrcDeleteFailForTest(true);
+
+        // Open overwrite FalloutNV.esm, seek to offset 10, attempt cross-volume rename with simulated src-delete failure
+        HANDLE hSrc = ::CreateFileW(
+            (sb.game_data / L"FalloutNV.esm").c_str(), DELETE | FILE_READ_DATA | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hSrc != INVALID_HANDLE_VALUE);
+        REQUIRE(::SetFilePointer(hSrc, 10, nullptr, FILE_BEGIN) == 10);
+
+        const std::wstring dst_nt = ToNtPath(preexisting_dst);
+        std::vector<uint8_t> rbuf(12 + dst_nt.size() * sizeof(wchar_t), 0);
+        rbuf[0] = 1;  // ReplaceIfExists = TRUE
+        const uint32_t flen = static_cast<uint32_t>(dst_nt.size() * sizeof(wchar_t));
+        std::memcpy(rbuf.data() + 8, &flen, 4);
+        std::memcpy(rbuf.data() + 12, dst_nt.data(), flen);
+
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS fail_st =
+            nt.set_info(hSrc, &iosb, rbuf.data(), static_cast<ULONG>(rbuf.size()), 10);
+        REQUIRE_FALSE(NT_SUCCESS(fail_st));
+        // Pre-existing dst MUST NOT be deleted by rollback!
+        REQUIRE(ExistsPhysical(preexisting_dst));
+
+        // Now allow src deletion to succeed -> cross-volume copy reads from ByteOffset=0 (NOT offset 10!)
+        SetSimulateCrossVolumeSrcDeleteFailForTest(false);
+        const NTSTATUS ok_st =
+            nt.set_info(hSrc, &iosb, rbuf.data(), static_cast<ULONG>(rbuf.size()), 10);
+        REQUIRE(NT_SUCCESS(ok_st));
+        ::CloseHandle(hSrc);
+
+        SetSimulateCrossVolumeRenameForTest(false);
+        REQUIRE(ActiveOverwritePathStateCount() == 0);
+        REQUIRE(ReadBytesRaw(preexisting_dst) == "ESM_ORIGINAL_CONTENT");
+        REQUIRE(ReadBytesRaw(sb.game_data / L"FalloutNV.esm") == "ESM_ORIGINAL_CONTENT");
+        REQUIRE(::CreateFileW(
+                    (sb.game_data / L"FalloutNV.esm").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) == INVALID_HANDLE_VALUE);
+    }
+}
