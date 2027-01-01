@@ -109,6 +109,7 @@ add_library(molo_core_lib STATIC
     src/vfs/vfs_hooks.cpp
     src/sdk/hook_slab.cpp
     src/sdk/cabi_plugin_adapter.cpp
+    src/xnvse_bridge.cpp
     src/core_config.cpp
     src/session_handshake.cpp
     src/module_host.cpp
@@ -144,6 +145,23 @@ target_link_libraries(MoLo.Core PRIVATE
 
 if(MSVC)
     target_compile_options(MoLo.Core PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
+endif()
+
+add_library(molo_xnvse_shim SHARED
+    src/xnvse_shim/shim_main.cpp
+)
+
+set_target_properties(molo_xnvse_shim PROPERTIES
+    OUTPUT_NAME "molo_xnvse_shim"
+    MSVC_RUNTIME_LIBRARY "MultiThreaded"
+)
+
+target_include_directories(molo_xnvse_shim PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+if(MSVC)
+    target_compile_options(molo_xnvse_shim PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
 endif()
 
 add_executable(molo-bootstrap-x86
@@ -211,8 +229,9 @@ add_executable(molo_sdk_tests
     tests/test_c11_abi.c
     tests/test_cabi_sdk.cpp
     tests/test_hook_slab.cpp
+    tests/test_xnvse_shim.cpp
 )
-add_dependencies(molo_sdk_tests molo_test_dummy_plugin)
+add_dependencies(molo_sdk_tests molo_test_dummy_plugin molo_xnvse_shim)
 
 target_link_libraries(molo_sdk_tests PRIVATE
     molo_core_lib
@@ -224,7 +243,11 @@ if(MSVC)
         LANGUAGE C
         COMPILE_OPTIONS "/TC;/std:c11;/W4;/WX;/utf-8"
     )
-    set_source_files_properties(tests/test_cabi_sdk.cpp tests/test_hook_slab.cpp PROPERTIES
+    set_source_files_properties(
+        tests/test_cabi_sdk.cpp
+        tests/test_hook_slab.cpp
+        tests/test_xnvse_shim.cpp
+        PROPERTIES
         COMPILE_OPTIONS "/W4;/permissive-;/Zc:__cplusplus;/EHsc;/utf-8"
     )
 endif()
@@ -257,3 +280,4 @@ add_test(NAME d3_tls_deadlock_and_dekker COMMAND molo_sdk_tests "[d3_tls_deadloc
 add_test(NAME d4_wx_slab_quota_chaining COMMAND molo_sdk_tests "[d4_wx_slab_quota_chaining]")
 add_test(NAME d5_anti_toctou COMMAND molo_sdk_tests "[d5_anti_toctou]")
 add_test(NAME d6_tick_budget_watchdog COMMAND molo_sdk_tests "[d6_tick_budget_watchdog]")
+add_test(NAME test_xnvse_shim COMMAND molo_sdk_tests "[test_xnvse_shim]")

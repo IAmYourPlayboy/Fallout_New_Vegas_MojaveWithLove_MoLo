@@ -18,9 +18,11 @@
 #include <sstream>
 #include <vector>
 
+#include "molo/cabi_plugin_adapter.hpp"
 #include "molo/core_config.hpp"
 #include "molo/core_runtime.hpp"
 #include "molo/heartbeat_module.hpp"
+#include "molo/hook_slab.hpp"
 #include "molo/module.hpp"
 #include "molo/pattern_scanner.hpp"
 #include "molo/pe_inspector.hpp"
@@ -30,6 +32,7 @@
 #include "molo/vfs_hooks.hpp"
 #include "molo/vfs_manifest.hpp"
 #include "molo/win32_raii.hpp"
+#include "molo/xnvse_bridge.hpp"
 
 namespace molo {
 
@@ -53,6 +56,152 @@ PodPeCopy SehCopyPeHeaderPod(const uint8_t* base) noexcept {
         out.ok = false;
     }
     return out;
+}
+
+bool SehProbeReadablePod(const uint8_t* addr) noexcept {
+    if (addr == nullptr) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (::VirtualQuery(addr, &mbi, sizeof(mbi)) == 0) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+        return false;
+    }
+    const DWORD base_prot = mbi.Protect & 0xFFU;
+    const bool readable =
+        (base_prot == PAGE_READONLY || base_prot == PAGE_READWRITE || base_prot == PAGE_WRITECOPY ||
+         base_prot == PAGE_EXECUTE_READ || base_prot == PAGE_EXECUTE_READWRITE ||
+         base_prot == PAGE_EXECUTE_WRITECOPY);
+    if (!readable) {
+        return false;
+    }
+    __try {
+        volatile uint8_t b = *addr;
+        (void)b;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct MoloUnicodeString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+
+struct LdrDllLoadedNotificationData {
+    ULONG Flags;
+    const MoloUnicodeString* FullDllName;
+    const MoloUnicodeString* BaseDllName;
+    PVOID DllBase;
+    ULONG SizeOfImage;
+};
+
+union LdrDllNotificationData {
+    LdrDllLoadedNotificationData Loaded;
+    LdrDllLoadedNotificationData Unloaded;
+};
+
+using LdrDllNotificationCallback = VOID(CALLBACK*)(
+    ULONG NotificationReason,
+    const LdrDllNotificationData* NotificationData,
+    PVOID Context);
+
+using LdrRegisterDllNotificationFn = LONG(NTAPI*)(
+    ULONG Flags,
+    LdrDllNotificationCallback NotificationFunction,
+    PVOID Context,
+    PVOID* Cookie);
+
+using LdrUnregisterDllNotificationFn = LONG(NTAPI*)(PVOID Cookie);
+
+constexpr ULONG kLdrDllNotificationReasonLoaded = 1U;
+
+std::atomic<bool> g_xnvse_dll_notified{false};
+std::atomic<HANDLE> g_ldr_notify_event{nullptr};
+std::atomic<PVOID> g_ldr_cookie{nullptr};
+
+bool EqualsAsciiIgnoreCaseWide(const wchar_t* s, size_t len, const wchar_t* target) noexcept {
+    size_t i = 0;
+    while (target[i] != L'\0') {
+        if (i >= len) {
+            return false;
+        }
+        wchar_t c = s[i];
+        if (c >= L'A' && c <= L'Z') {
+            c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        if (c != target[i]) {
+            return false;
+        }
+        ++i;
+    }
+    return i == len;
+}
+
+// Strictly lock-free, allocation-free, I/O-free loader callback (Spec v10 §1.1 & §4)
+VOID CALLBACK MoloLdrDllCallback(
+    ULONG reason,
+    const LdrDllNotificationData* data,
+    PVOID) {
+    if (reason != kLdrDllNotificationReasonLoaded || data == nullptr ||
+        data->Loaded.BaseDllName == nullptr || data->Loaded.BaseDllName->Buffer == nullptr) {
+        return;
+    }
+    const size_t wlen = data->Loaded.BaseDllName->Length / sizeof(wchar_t);
+    if (EqualsAsciiIgnoreCaseWide(data->Loaded.BaseDllName->Buffer, wlen, L"nvse_1_4.dll")) {
+        g_xnvse_dll_notified.store(true, std::memory_order_release);
+        HANDLE ev = g_ldr_notify_event.load(std::memory_order_acquire);
+        if (ev != nullptr) {
+            ::SetEvent(ev);
+        }
+    }
+}
+
+void RegisterLdrNotificationPhase1() noexcept {
+    HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) {
+        return;
+    }
+    auto reg_fn = reinterpret_cast<LdrRegisterDllNotificationFn>(
+        ::GetProcAddress(ntdll, "LdrRegisterDllNotification"));
+    if (reg_fn == nullptr) {
+        return;
+    }
+    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_ldr_notify_event.store(ev, std::memory_order_release);
+    PVOID cookie = nullptr;
+    if (reg_fn(0, &MoloLdrDllCallback, nullptr, &cookie) == 0 && cookie != nullptr) {
+        g_ldr_cookie.store(cookie, std::memory_order_release);
+    }
+    if (::GetModuleHandleW(L"nvse_1_4.dll") != nullptr) {
+        g_xnvse_dll_notified.store(true, std::memory_order_release);
+        if (ev != nullptr) {
+            ::SetEvent(ev);
+        }
+    }
+}
+
+void UnregisterLdrNotificationOutsideDllMain() noexcept {
+    PVOID cookie = g_ldr_cookie.exchange(nullptr, std::memory_order_acq_rel);
+    if (cookie == nullptr) {
+        return;
+    }
+    HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) {
+        return;
+    }
+    auto unreg_fn = reinterpret_cast<LdrUnregisterDllNotificationFn>(
+        ::GetProcAddress(ntdll, "LdrUnregisterDllNotification"));
+    if (unreg_fn != nullptr) {
+        (void)unreg_fn(cookie);
+    }
 }
 
 std::atomic<bool> g_started{false};
@@ -373,6 +522,9 @@ void CoreRuntime::Run() {
     std::string vfs_warning;
     Phase1Status phase1_status = Phase1Status::Ok;
     uint32_t vfs_rules_count = 0;
+    std::optional<vfs::VfsManifest> loaded_vfs_manifest;
+
+    RegisterLdrNotificationPhase1();
 
     if (use_direct_handles) {
         if (active_hs.has_value() && !active_hs->vfs_manifest_path.empty()) {
@@ -387,6 +539,7 @@ void CoreRuntime::Run() {
                     vfs_warning = "Failed to install/arm Phase 1 ntdll-VFS hooks";
                     phase1_status = Phase1Status::VfsUnavailable;
                 }
+                loaded_vfs_manifest = std::move(*manifest_res.value);
             } else {
                 vfs_mode_str = "unavailable";
                 vfs_warning = "Failed to load VFS manifest: " + manifest_res.error;
@@ -397,6 +550,12 @@ void CoreRuntime::Run() {
                (active_hs->launch_mode == "relaunch_attach" ||
                 active_hs->launch_mode == "steam_attach")) {
         vfs_mode_str = "late_attached_no_early_vfs";
+        if (!active_hs->vfs_manifest_path.empty()) {
+            auto manifest_res = vfs::LoadVfsManifestFile(Utf8ToWide(active_hs->vfs_manifest_path));
+            if (manifest_res.Ok()) {
+                loaded_vfs_manifest = std::move(*manifest_res.value);
+            }
+        }
     }
 
     // Signal Phase 1 completion BEFORE heavy Phase 2 work (SHA-256, PatternScanner, module attach)
@@ -490,6 +649,9 @@ void CoreRuntime::Run() {
         }
     }
 
+    // Phase 2 Barrier (Spec v10 §1.1 step 6):
+    // - When VFS is active: wait for first VFS hit OR readable .text after SteamStub unpack (capped at 30s).
+    // - When VFS is unavailable/late-attached: step-wise VirtualQuery(MEM_COMMIT | readable) + POD SEH every 50ms up to 30s.
     const auto* module_base = reinterpret_cast<const uint8_t*>(::GetModuleHandleW(nullptr));
     size_t text_rva = 0;
     size_t text_size = 0;
@@ -508,9 +670,31 @@ void CoreRuntime::Run() {
         }
     }
 
+    if (module_base != nullptr && text_size > 0 && text_rva < image_size) {
+        const auto barrier_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        const uint8_t* text_probe_addr = module_base + text_rva;
+        while (std::chrono::steady_clock::now() < barrier_deadline &&
+               !g_shutdown_requested.load(std::memory_order_acquire)) {
+            const bool text_ok = SehProbeReadablePod(text_probe_addr);
+            if (vfs_mode_str == "active") {
+                if (text_ok && vfs::GetVfsStatusSnapshot().vfs_hits > 0) {
+                    break;
+                }
+            } else if (text_ok) {
+                break;
+            }
+            ::Sleep(50);
+        }
+    }
+
     auto sha_res = ComputeFileSha256Hex(Utf8ToWide(host.exe_path_utf8));
     host.exe_sha256 = sha_res.Ok() ? *sha_res.value : std::string(64, '0');
-    host.xnvse_active = (::GetModuleHandleW(L"nvse_1_4.dll") != nullptr);
+    const bool xnvse_seen =
+        g_xnvse_dll_notified.load(std::memory_order_acquire) ||
+        (::GetModuleHandleW(L"nvse_1_4.dll") != nullptr);
+    host.xnvse_active = xnvse_seen || xnvse::XnvseBridgeState::Global().IsXnvseActive();
+    xnvse::XnvseBridgeState::Global().SetXnvseInstalled(xnvse_seen);
 
     ipc::NamedPipeClient ipc_client;
     FileAndIpcLogger logger(host.data_dir_utf8, ipc_client, runtime_cfg.min_log_level);
@@ -546,9 +730,150 @@ void CoreRuntime::Run() {
     ModuleHost module_host(ctx);
     ctx.BindHost(&module_host);
 
+    static sdk::HookSlab* g_phase2_hook_slab = new sdk::HookSlab();
+    (void)g_phase2_hook_slab->InitializeOnce();
+
     const auto runtime_start = std::chrono::steady_clock::now();
     module_host.Register(std::make_unique<CoreHeartbeatModule>());
+
+    // Register compiled native-x86 SDK plugins in deterministic (priority, id) order
+    if (loaded_vfs_manifest.has_value() && !loaded_vfs_manifest->native_plugins.empty()) {
+        std::string profile_id = "default";
+        if (!config_path_utf8.empty()) {
+            const auto p = std::filesystem::path(Utf8ToWide(config_path_utf8)).parent_path().filename();
+            if (!p.empty()) {
+                profile_id = WideToUtf8(p.wstring());
+            }
+        }
+        const std::string game_dir_utf8 =
+            WideToUtf8(std::filesystem::path(Utf8ToWide(host.exe_path_utf8)).parent_path().wstring());
+        const std::string docs_dir_utf8 =
+            loaded_vfs_manifest->docs_ini_dir.empty()
+                ? std::string{}
+                : WideToUtf8(loaded_vfs_manifest->docs_ini_dir);
+
+        for (const auto& np : loaded_vfs_manifest->native_plugins) {
+            sdk::CAbiPluginConfig pcfg;
+            pcfg.id = np.id;
+            pcfg.dll_path = np.dll_path;
+            pcfg.expected_sha256 = np.expected_sha256;
+            pcfg.priority = np.priority;
+            pcfg.capabilities = np.capabilities;
+            pcfg.tick_budget_us = np.tick_budget_us;
+            pcfg.ipc_rate_limit_per_sec = np.ipc_rate_limit_per_sec;
+            pcfg.profile_id_utf8 = profile_id;
+            pcfg.plugin_install_dir_utf8 =
+                WideToUtf8(std::filesystem::path(np.dll_path).parent_path().wstring());
+            pcfg.plugin_data_dir_utf8 = host.data_dir_utf8 + "\\profiles\\" + profile_id +
+                                        "\\plugin-data\\" + np.id;
+            pcfg.game_dir_utf8 = game_dir_utf8;
+            pcfg.docs_dir_utf8 = docs_dir_utf8;
+
+            std::error_code ec;
+            std::filesystem::create_directories(Utf8ToWide(pcfg.plugin_data_dir_utf8), ec);
+            module_host.Register(
+                std::make_unique<sdk::CAbiPluginAdapter>(std::move(pcfg), *g_phase2_hook_slab));
+        }
+    }
+
     module_host.AttachAll(runtime_cfg);
+
+    auto& xnvse_bridge = xnvse::XnvseBridgeState::Global();
+    xnvse::XnvseRuntimeCallbacks xnvse_cbs;
+    xnvse_cbs.on_capabilities_changed = [&](std::string_view reason, bool xa, bool mlt) {
+        if (!ipc_client.IsConnected()) {
+            return;
+        }
+        const nlohmann::json ev = {
+            {"v", 2},
+            {"kind", "event"},
+            {"type", "core.capabilities_changed"},
+            {"id", 0},
+            {"ok", true},
+            {"error", nullptr},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload",
+             {
+                 {"capabilities",
+                  {
+                      {"vfs_active", vfs_mode_str == "active"},
+                      {"phase2_ready", true},
+                      {"xnvse_installed", xnvse_bridge.IsXnvseInstalled()},
+                      {"xnvse_active", xa},
+                      {"main_loop_tick", mlt},
+                      {"d3d9_hooked", false},
+                      {"save_watcher_active", vfs_mode_str == "active"},
+                  }},
+                 {"reason", std::string(reason)},
+             }},
+        };
+        ipc_client.SendJsonWithPriority(ipc::OutPriority::Ctrl, ipc::SafeDumpJson(ev));
+    };
+    xnvse_cbs.on_save_event = [&](std::string_view kind, std::string_view path_utf8) {
+        if (!ipc_client.IsConnected()) {
+            return;
+        }
+        const nlohmann::json ev = {
+            {"v", 2},
+            {"kind", "event"},
+            {"type", "save.event"},
+            {"id", 0},
+            {"ok", true},
+            {"error", nullptr},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload",
+             {
+                 {"event_kind", std::string(kind)},
+                 {"path_utf8", std::string(path_utf8)},
+                 {"source", "xnvse"},
+             }},
+        };
+        ipc_client.SendJsonWithPriority(ipc::OutPriority::Ctrl, ipc::SafeDumpJson(ev));
+    };
+    xnvse_cbs.on_drain_game_tick_ipc = [&]() {
+        ipc_client.Router().DrainGameTickQueue(250);
+    };
+    xnvse_cbs.on_budget_event =
+        [&](const std::string& plugin_id, std::string_view status, std::string_view detail) {
+            if (!ipc_client.IsConnected()) {
+                return;
+            }
+            const nlohmann::json ev = {
+                {"v", 2},
+                {"kind", "event"},
+                {"type", "module.status_changed"},
+                {"id", 0},
+                {"ok", false},
+                {"error", std::string(detail)},
+                {"ts_ms", CurrentUnixMs()},
+                {"payload",
+                 {
+                     {"module_id", plugin_id},
+                     {"status", std::string(status)},
+                     {"seh_code", nullptr},
+                     {"dump_path", nullptr},
+                     {"detail", std::string(detail)},
+                 }},
+            };
+            ipc_client.SendJsonWithPriority(ipc::OutPriority::Ctrl, ipc::SafeDumpJson(ev));
+        };
+    xnvse_cbs.on_exit_game = [&]() {
+        UnregisterLdrNotificationOutsideDllMain();
+        const nlohmann::json bye_v2 = {
+            {"v", 2},
+            {"kind", "event"},
+            {"type", "core.shutdown"},
+            {"id", 0},
+            {"ok", true},
+            {"error", nullptr},
+            {"ts_ms", CurrentUnixMs()},
+            {"payload", {{"reason", "xnvse_exit_game"}}},
+        };
+        ipc_client.BeginGracefulShutdown(200, ipc::SafeDumpJson(bye_v2));
+        RequestShutdown();
+    };
+    xnvse_bridge.BindCallbacks(std::move(xnvse_cbs));
+    xnvse_bridge.SetPhase2Ready(true);
 
     const bool heartbeat_enabled = runtime_cfg.IsModuleEnabled("CoreHeartbeat", true);
     uint64_t fallback_ping_handle = 0;
@@ -734,6 +1059,7 @@ void CoreRuntime::Run() {
     }
 
     module_host.DetachAll();
+    UnregisterLdrNotificationOutsideDllMain();
     if (fallback_ping_handle != 0) {
         (void)ipc_client.Router().UnregisterHandler("MoLo.Core", fallback_ping_handle);
         fallback_ping_handle = 0;

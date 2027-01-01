@@ -60,6 +60,9 @@ try {
     New-Item -ItemType Directory -Force -Path $runtimeStage | Out-Null
     Copy-Item -Force 'core\build\Release\MoLo.Core.dll' (Join-Path $runtimeStage 'MoLo.Core.dll')
     Copy-Item -Force 'core\build\Release\molo-bootstrap-x86.exe' (Join-Path $runtimeStage 'molo-bootstrap-x86.exe')
+    if (Test-Path 'core\build\Release\molo_xnvse_shim.dll') {
+        Copy-Item -Force 'core\build\Release\molo_xnvse_shim.dll' (Join-Path $runtimeStage 'molo_xnvse_shim.dll')
+    }
 
     Write-Output "=== [5/7] Typecheck, Test & Build React/TS Frontend ==="
     npm --prefix apps/launcher run typecheck
@@ -95,8 +98,8 @@ try {
     }
     Write-Output "VERIFIED_NO_CFG_DEV ($($latestOutput.FullName))"
 
-    Write-Output "=== MoLo v0.3 BUILD SUCCEEDED ==="
-    Get-Item 'core/build/Release/MoLo.Core.dll', 'core/build/Release/molo-bootstrap-x86.exe', 'apps/launcher/src-tauri/target/release/molo-launcher.exe' |
+    Write-Output "=== MoLo v0.4 BUILD SUCCEEDED ==="
+    Get-Item 'core/build/Release/MoLo.Core.dll', 'core/build/Release/molo-bootstrap-x86.exe', 'core/build/Release/molo_xnvse_shim.dll', 'apps/launcher/src-tauri/target/release/molo-launcher.exe', 'apps/launcher/src-tauri/target/release/molo-sdk.exe' -ErrorAction SilentlyContinue |
         Select-Object FullName, Length |
         Format-Table -AutoSize
 } finally {

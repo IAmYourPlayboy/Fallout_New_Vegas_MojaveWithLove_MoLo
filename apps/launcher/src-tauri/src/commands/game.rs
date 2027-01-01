@@ -29,10 +29,10 @@ use crate::ipc::protocol::{
 };
 use crate::launcher::bootstrap::{
     check_steam_active_process, find_process_by_exact_path, now_unix_ms,
-    remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper, select_launch_mode,
-    spawn_named_dump_watcher, wait_for_process_exit, write_session_handshake,
-    BridgeConnectionState, BridgeSnapshot, LaunchGuard, LaunchMode, LaunchResult, PingResult,
-    SessionHandshakeFile,
+    remove_session_handshake_for, resolve_runtime_binaries, resolve_xnvse_shim_binary,
+    run_bootstrapper, select_launch_mode, spawn_named_dump_watcher, wait_for_process_exit,
+    write_session_handshake, BridgeConnectionState, BridgeSnapshot, LaunchGuard, LaunchMode,
+    LaunchResult, PingResult, SessionHandshakeFile,
 };
 use crate::net::actor::NetHandle;
 use crate::net::ui_gate::UiGateHandle;
@@ -382,6 +382,7 @@ pub async fn launch_game(
     let docs_ini_dir = default_ini_dir().ok();
     let plugins_txt_path = default_plugins_txt_path();
     let saves_dir = default_saves_dir();
+    let xnvse_shim_path = resolve_xnvse_shim_binary(resource_dir.as_deref());
     let vfs_manifest_path = match compile_vfs_manifest(&CompileVfsManifestParams {
         data_dir: &state.data_dir,
         profile_id: active_profile_id,
@@ -390,7 +391,7 @@ pub async fn launch_game(
         docs_ini_dir: docs_ini_dir.as_deref(),
         plugins_txt_path: plugins_txt_path.as_deref(),
         saves_dir: saves_dir.as_deref(),
-        xnvse_shim_path: None,
+        xnvse_shim_path: xnvse_shim_path.as_deref(),
         extra_layers: &resolved_plugins.vfs_layers,
         native_plugins: &resolved_plugins.native_plugins,
         extra_ini_overrides: &[],

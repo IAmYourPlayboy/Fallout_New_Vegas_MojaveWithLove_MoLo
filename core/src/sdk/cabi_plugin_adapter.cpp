@@ -14,6 +14,7 @@
 #include "molo/phase1_shared.hpp"
 #include "molo/tls_guard.hpp"
 #include "molo/win32_raii.hpp"
+#include "molo/xnvse_bridge.hpp"
 
 namespace molo::sdk {
 
@@ -240,6 +241,7 @@ CAbiPluginAdapter::CAbiPluginAdapter(
     hook_owner_.on_quarantine = [this](const std::string&, uint32_t seh_code, const std::string& detail) {
         faulted_ = true;
         hook_slab_.QuarantineOwnerNonBlocking(&hook_owner_);
+        xnvse::XnvseBridgeState::Global().Ticks().QuarantineOwnerNonBlocking(&hook_owner_);
         EmitCoreFault("quarantined", seh_code, detail);
     };
     BuildHostApi();
@@ -471,8 +473,10 @@ bool CAbiPluginAdapter::OnAttach(CoreContext& ctx) {
         MoLoStrView{hi.exe_sha256.data(), static_cast<uint32_t>(hi.exe_sha256.size())};
     host_info.pid = hi.pid;
     host_info.is_laa_4gb = hi.is_laa_4gb ? MOLO_TRUE : MOLO_FALSE;
-    host_info.xnvse_active = hi.xnvse_active ? MOLO_TRUE : MOLO_FALSE;
-    host_info.main_loop_tick = MOLO_FALSE;
+    host_info.xnvse_active =
+        (hi.xnvse_active || xnvse::XnvseBridgeState::Global().IsXnvseActive()) ? MOLO_TRUE : MOLO_FALSE;
+    host_info.main_loop_tick =
+        xnvse::XnvseBridgeState::Global().IsMainLoopTickActive() ? MOLO_TRUE : MOLO_FALSE;
     host_info.reserved0 = 0;
 
     MoLoPluginInfoV1 pinfo{};
@@ -528,13 +532,18 @@ void CAbiPluginAdapter::OnDetach() {
 
     std::vector<uint64_t> hooks;
     std::vector<uint64_t> ipcs;
+    std::vector<uint64_t> ticks;
     {
         std::lock_guard<std::mutex> lock(handles_mu_);
         hooks.swap(owned_hook_handles_);
         ipcs.swap(owned_ipc_handles_);
+        ticks.swap(owned_tick_handles_);
     }
     for (uint64_t h : hooks) {
         (void)hook_slab_.DestroyHook(&hook_owner_, h);
+    }
+    for (uint64_t h : ticks) {
+        (void)xnvse::XnvseBridgeState::Global().Ticks().UnregisterTick(&hook_owner_, h);
     }
     if (ctx_ != nullptr) {
         for (uint64_t h : ipcs) {
@@ -707,48 +716,71 @@ int32_t __cdecl CAbiPluginAdapter::ApiIpcUnregisterHandler(void* ctx, uint64_t h
 
 int32_t __cdecl CAbiPluginAdapter::ApiRegisterTick(
     void* ctx,
-    MoLoTickFn,
-    void*,
-    uint64_t*) {
-    if (ctx == nullptr) {
+    MoLoTickFn fn,
+    void* user_data,
+    uint64_t* out_handle) {
+    auto* self = static_cast<CAbiPluginAdapter*>(ctx);
+    if (self == nullptr || fn == nullptr || out_handle == nullptr) {
         return MOLO_ERR_INVALID_ARG;
     }
     if (WouldDeadlock(FrameKind::Tick, nullptr)) {
         return MOLO_ERR_WOULD_DEADLOCK;
     }
-    return MOLO_ERR_UNSUPPORTED;  // Requires live main_loop_tick (armed via xNVSE shim)
+    auto& bridge = xnvse::XnvseBridgeState::Global();
+    if (!bridge.IsMainLoopTickActive()) {
+        return MOLO_ERR_UNSUPPORTED;
+    }
+    const int32_t rc = bridge.Ticks().RegisterTick(
+        &self->hook_owner_, self->cfg_.tick_budget_us, fn, user_data, out_handle);
+    if (rc == MOLO_ERR_OK) {
+        std::lock_guard<std::mutex> lock(self->handles_mu_);
+        self->owned_tick_handles_.push_back(*out_handle);
+    }
+    return rc;
 }
 
-int32_t __cdecl CAbiPluginAdapter::ApiUnregisterTick(void* ctx, uint64_t) {
-    if (ctx == nullptr) {
+int32_t __cdecl CAbiPluginAdapter::ApiUnregisterTick(void* ctx, uint64_t handle) {
+    auto* self = static_cast<CAbiPluginAdapter*>(ctx);
+    if (self == nullptr || handle == 0) {
         return MOLO_ERR_INVALID_ARG;
     }
     if (WouldDeadlock(FrameKind::Tick, nullptr)) {
         return MOLO_ERR_WOULD_DEADLOCK;
     }
-    return MOLO_ERR_UNSUPPORTED;
+    const int32_t rc =
+        xnvse::XnvseBridgeState::Global().Ticks().UnregisterTick(&self->hook_owner_, handle);
+    if (rc == MOLO_ERR_OK) {
+        std::lock_guard<std::mutex> lock(self->handles_mu_);
+        self->owned_tick_handles_.erase(
+            std::remove(self->owned_tick_handles_.begin(), self->owned_tick_handles_.end(), handle),
+            self->owned_tick_handles_.end());
+    }
+    return rc;
 }
 
 int32_t __cdecl CAbiPluginAdapter::ApiRegisterCapabilityListener(
     void* ctx,
     MoLoCapabilityFn fn,
-    void*,
+    void* user_data,
     uint64_t* out_handle) {
-    if (ctx == nullptr || fn == nullptr || out_handle == nullptr) {
+    auto* self = static_cast<CAbiPluginAdapter*>(ctx);
+    if (self == nullptr || fn == nullptr || out_handle == nullptr) {
         return MOLO_ERR_INVALID_ARG;
     }
-    *out_handle = 1;
-    return MOLO_ERR_OK;
+    return xnvse::XnvseBridgeState::Global().RegisterCapabilityListener(
+        &self->hook_owner_, fn, user_data, out_handle);
 }
 
 int32_t __cdecl CAbiPluginAdapter::ApiScheduleMainThread(
     void* ctx,
     MoLoMainThreadTaskFn fn,
-    void*) {
-    if (ctx == nullptr || fn == nullptr) {
+    void* user_data) {
+    auto* self = static_cast<CAbiPluginAdapter*>(ctx);
+    if (self == nullptr || fn == nullptr) {
         return MOLO_ERR_INVALID_ARG;
     }
-    return MOLO_ERR_UNSUPPORTED;  // Requires main_loop_tick == true
+    return xnvse::XnvseBridgeState::Global().ScheduleMainThreadTask(
+        &self->hook_owner_, fn, user_data);
 }
 
 int32_t __cdecl CAbiPluginAdapter::ApiHookCreateMid(
@@ -826,10 +858,13 @@ const void* __cdecl CAbiPluginAdapter::ApiQueryBridge(
 
 const void* __cdecl CAbiPluginAdapter::ApiXnvseQueryInterface(void* ctx, uint32_t iface_id) {
     auto* self = static_cast<CAbiPluginAdapter*>(ctx);
-    if (self == nullptr || !self->xnvse_query_fn_) {
+    if (self == nullptr) {
         return nullptr;
     }
-    return self->xnvse_query_fn_(iface_id);
+    if (self->xnvse_query_fn_) {
+        return self->xnvse_query_fn_(iface_id);
+    }
+    return xnvse::XnvseBridgeState::Global().QueryXnvseInterface(iface_id);
 }
 
 }  // namespace molo::sdk

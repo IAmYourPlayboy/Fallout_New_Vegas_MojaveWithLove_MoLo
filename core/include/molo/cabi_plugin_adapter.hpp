@@ -149,6 +149,7 @@ private:
     std::mutex handles_mu_;
     std::vector<uint64_t> owned_hook_handles_;
     std::vector<uint64_t> owned_ipc_handles_;
+    std::vector<uint64_t> owned_tick_handles_;
 };
 
 }  // namespace molo::sdk
