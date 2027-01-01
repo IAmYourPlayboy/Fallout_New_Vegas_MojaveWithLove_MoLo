@@ -5,14 +5,15 @@ use std::time::{Duration, SystemTime};
 
 use molo_launcher_lib::config::default_data_dir;
 use molo_launcher_lib::discovery::{discover_all, Edition, KNOWN_STEAM_PCR_SHA256};
-use molo_launcher_lib::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent};
+use molo_launcher_lib::ipc::pipe_server::{
+    spawn_named_pipe_server, PipeClientPolicy, PipeServerEvent,
+};
 use molo_launcher_lib::ipc::protocol::{IpcEnvelope, IpcMessage};
 use molo_launcher_lib::launcher::bootstrap::{
     now_unix_ms, remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper,
     select_launch_mode, write_session_handshake, SessionHandshakeFile,
 };
 use molo_launcher_lib::profiles::{write_profile_runtime_config, MoLoProfile};
-use tokio::sync::mpsc;
 
 fn snapshot_dir(root: &Path) -> BTreeMap<String, (u64, Option<SystemTime>)> {
     let mut map = BTreeMap::new();
@@ -102,8 +103,12 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
     );
     write_session_handshake(&data_dir, &hs).expect("handshake written");
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let pipe = spawn_named_pipe_server(pipe_name.clone(), tx).expect("pipe server spawned");
+    let policy = PipeClientPolicy {
+        expected_pid: None,
+        expected_exe_path: Some(pcr.exe_path.clone()),
+    };
+    let (pipe, mut rxs) =
+        spawn_named_pipe_server(pipe_name.clone(), policy).expect("pipe server spawned");
 
     let pid = run_bootstrapper(
         &bootstrapper,
@@ -128,7 +133,16 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
     while tokio::time::Instant::now() < deadline
         && !(got_hello && got_heartbeat && ping_rtt.is_some())
     {
-        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+        let next_ev = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                ev = rxs.ctrl_rx.recv() => ev,
+                Some(ev) = rxs.plugin_rx.recv() => Some(ev),
+                Some(ev) = rxs.log_rx.recv() => Some(ev),
+            }
+        })
+        .await;
+        match next_ev {
             Ok(Some(PipeServerEvent::Incoming(IpcEnvelope { message, .. }))) => match message {
                 IpcMessage::CoreHello(h) => {
                     println!(

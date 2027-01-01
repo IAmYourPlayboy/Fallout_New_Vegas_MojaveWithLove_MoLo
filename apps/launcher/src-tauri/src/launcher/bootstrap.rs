@@ -170,6 +170,55 @@ pub enum BridgeConnectionState {
     Error,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeCapabilities {
+    #[serde(default)]
+    pub phase2_ready: bool,
+    #[serde(default)]
+    pub xnvse_active: bool,
+    #[serde(default)]
+    pub main_loop_tick: bool,
+    #[serde(default)]
+    pub vfs_active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsRecentEvent {
+    pub ts_ms: u64,
+    pub op: String,
+    pub path: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsStatusPayload {
+    pub vfs_mode: String,
+    pub vfs_hits: u64,
+    pub vfs_cow_count: u64,
+    pub vfs_whiteouts: u64,
+    pub vfs_passthrough_count: u64,
+    #[serde(default)]
+    pub recent_events: Vec<VfsRecentEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveEventPayload {
+    pub event_kind: String,
+    pub path_utf8: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreFaultPayload {
+    pub module_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub seh_code: Option<String>,
+    #[serde(default)]
+    pub dump_path: Option<String>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeSnapshot {
     #[serde(default)]
@@ -181,6 +230,16 @@ pub struct BridgeSnapshot {
     pub heartbeat_count: u64,
     pub last_uptime_ms: Option<u64>,
     pub logs: VecDeque<LogEventPayload>,
+    #[serde(default)]
+    pub capabilities: BridgeCapabilities,
+    #[serde(default)]
+    pub vfs_status: Option<VfsStatusPayload>,
+    #[serde(default)]
+    pub plugin_statuses: Vec<crate::ipc::protocol::ModuleStatusPayload>,
+    #[serde(default)]
+    pub save_events: VecDeque<SaveEventPayload>,
+    #[serde(default)]
+    pub faults: VecDeque<CoreFaultPayload>,
 }
 
 impl Default for BridgeSnapshot {
@@ -194,6 +253,11 @@ impl Default for BridgeSnapshot {
             heartbeat_count: 0,
             last_uptime_ms: None,
             logs: VecDeque::new(),
+            capabilities: BridgeCapabilities::default(),
+            vfs_status: None,
+            plugin_statuses: Vec::new(),
+            save_events: VecDeque::new(),
+            faults: VecDeque::new(),
         }
     }
 }

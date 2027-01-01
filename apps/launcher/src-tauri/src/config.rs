@@ -222,7 +222,18 @@ pub fn validate_safe_single_segment_id(id: &str, label: &str) -> Result<(), MoLo
     Ok(())
 }
 
-pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), MoLoError> {
+pub fn atomic_write_bytes(
+    path: &Path,
+    content: &[u8],
+    replace_existing: bool,
+) -> Result<(), MoLoError> {
+    if !replace_existing && path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("Refusing to overwrite existing file: {}", path.display()),
+        )
+        .into());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -261,13 +272,12 @@ pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), MoLoError> 
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let moved = unsafe {
-            MoveFileExW(
-                PCWSTR(src_w.as_ptr()),
-                PCWSTR(dst_w.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
+        let flags = if replace_existing {
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVEFILE_WRITE_THROUGH
         };
+        let moved = unsafe { MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), flags) };
         if let Err(err) = moved {
             let _ = fs::remove_file(&tmp_path);
             return Err(std::io::Error::other(format!("MoveFileExW failed: {err}")).into());
@@ -276,6 +286,14 @@ pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), MoLoError> 
 
     #[cfg(not(windows))]
     {
+        if !replace_existing && path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("Refusing to overwrite existing file: {}", path.display()),
+            )
+            .into());
+        }
         if let Err(err) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
@@ -286,7 +304,7 @@ pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), MoLoError> 
 }
 
 pub fn atomic_write_string(path: &Path, content: &str) -> Result<(), MoLoError> {
-    atomic_write_bytes(path, content.as_bytes())
+    atomic_write_bytes(path, content.as_bytes(), true)
 }
 
 pub fn load_config(data_dir: &Path) -> Result<LauncherConfig, MoLoError> {
@@ -335,6 +353,17 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn atomic_write_bytes_with_replace_existing_false_refuses_overwrite() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("Save1.fos");
+        atomic_write_bytes(&target, b"live-save", false).expect("initial create ok");
+        assert!(atomic_write_bytes(&target, b"clobber", false).is_err());
+        assert_eq!(fs::read(&target).expect("read"), b"live-save");
+        atomic_write_bytes(&target, b"replaced", true).expect("explicit replace ok");
+        assert_eq!(fs::read(&target).expect("read"), b"replaced");
     }
 
     #[test]

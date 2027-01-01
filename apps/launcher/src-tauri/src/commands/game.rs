@@ -7,7 +7,7 @@ use std::time::Duration;
 use molo_net_proto::EditionWire;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 
 use crate::config::{load_config, normalize_windows_path_key, save_config};
 use crate::discovery::plugins::default_plugins_txt_path;
@@ -16,7 +16,9 @@ use crate::discovery::{
     PluginEntry,
 };
 use crate::fos::FosActivitySource;
-use crate::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent};
+use crate::ipc::pipe_server::{
+    spawn_named_pipe_server, PipeClientPolicy, PipeEventReceivers, PipeServerEvent,
+};
 use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
 use crate::launcher::bootstrap::{
     check_steam_active_process, find_process_by_exact_path, now_unix_ms,
@@ -357,9 +359,12 @@ pub async fn launch_game(
         return Err(err.to_string());
     }
 
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let pipe_handle = match spawn_named_pipe_server(pipe_name.clone(), ev_tx) {
-        Ok(h) => Arc::new(h),
+    let pipe_policy = PipeClientPolicy {
+        expected_pid: None,
+        expected_exe_path: Some(inst.exe_path.clone()),
+    };
+    let (pipe_handle, mut ev_rxs) = match spawn_named_pipe_server(pipe_name.clone(), pipe_policy) {
+        Ok((h, rxs)) => (Arc::new(h), rxs),
         Err(err) => {
             remove_session_handshake_for(&state.data_dir, &session_id);
             fail_launch(
@@ -443,7 +448,8 @@ pub async fn launch_game(
             let early_exit_code: Option<Option<u32>> = loop {
                 let next = if !got_hello {
                     tokio::select! {
-                        ev = ev_rx.recv() => ev,
+                        biased;
+                        ev = recv_prioritized_pipe_event(&mut ev_rxs) => ev,
                         code = &mut proc_exit_fut => {
                             break Some(code);
                         }
@@ -452,7 +458,7 @@ pub async fn launch_game(
                         }
                     }
                 } else {
-                    ev_rx.recv().await
+                    recv_prioritized_pipe_event(&mut ev_rxs).await
                 };
 
                 let Some(event) = next else {
@@ -677,17 +683,21 @@ pub async fn launch_game(
                         format!("Ошибка fallback active-session.json: {err}"),
                     );
                 }
-                let (new_tx, new_rx) = mpsc::unbounded_channel();
-                let new_pipe_handle = match spawn_named_pipe_server(new_pipe.clone(), new_tx) {
-                    Ok(h) => Arc::new(h),
-                    Err(err) => {
-                        remove_session_handshake_for(&data_dir, &new_sid);
-                        break (
-                            BridgeConnectionState::Error,
-                            format!("Ошибка пересоздания IPC pipe: {err}"),
-                        );
-                    }
+                let next_policy = PipeClientPolicy {
+                    expected_pid: found_pid,
+                    expected_exe_path: Some(inst_bg.exe_path.clone()),
                 };
+                let (new_pipe_handle, new_rxs) =
+                    match spawn_named_pipe_server(new_pipe.clone(), next_policy) {
+                        Ok((h, rxs)) => (Arc::new(h), rxs),
+                        Err(err) => {
+                            remove_session_handshake_for(&data_dir, &new_sid);
+                            break (
+                                BridgeConnectionState::Error,
+                                format!("Ошибка пересоздания IPC pipe: {err}"),
+                            );
+                        }
+                    };
                 {
                     let mut active = pipe_arc.lock().await;
                     *active = Some(Arc::clone(&new_pipe_handle));
@@ -707,7 +717,7 @@ pub async fn launch_game(
                     Ok(attached_pid) => {
                         session_id_bg = new_sid;
                         pipe_handle_bg = new_pipe_handle;
-                        ev_rx = new_rx;
+                        ev_rxs = new_rxs;
                         current_pid = attached_pid;
                         hello_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
                         continue;
@@ -756,6 +766,15 @@ pub async fn launch_game(
         pid,
         mode: mode.as_wire_str().to_string(),
     })
+}
+
+async fn recv_prioritized_pipe_event(rxs: &mut PipeEventReceivers) -> Option<PipeServerEvent> {
+    tokio::select! {
+        biased;
+        ev = rxs.ctrl_rx.recv() => ev,
+        Some(ev) = rxs.plugin_rx.recv() => Some(ev),
+        Some(ev) = rxs.log_rx.recv() => Some(ev),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

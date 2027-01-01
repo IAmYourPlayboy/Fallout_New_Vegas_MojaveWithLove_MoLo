@@ -197,12 +197,20 @@ impl UiGateCore {
             }
             UiGateMode::Focused => vec![ev],
             UiGateMode::VisibleUnfocused => {
-                // Coalesce repeated snapshot ticks so VisibleUnfocused never bursts WebView2
-                if ev.event_name == "net:state" {
-                    self.unfocused_queue.retain(|q| q.event_name != "net:state");
+                // Coalesce repeated snapshot ticks (`net:state`, `bridge:vfs_status`) so VisibleUnfocused never bursts WebView2
+                if ev.event_name == "net:state" || ev.event_name == "bridge:vfs_status" {
+                    let name = ev.event_name;
+                    self.unfocused_queue.retain(|q| q.event_name != name);
                 }
                 if self.unfocused_queue.len() >= MAX_QUEUED_UNFOCUSED_EVENTS {
-                    self.unfocused_queue.remove(0);
+                    // Never evict critical save_event or fault records if a low-priority event can be dropped instead
+                    if let Some(pos) = self.unfocused_queue.iter().position(|q| {
+                        q.event_name != "bridge:save_event" && q.event_name != "bridge:fault"
+                    }) {
+                        self.unfocused_queue.remove(pos);
+                    } else {
+                        self.unfocused_queue.remove(0);
+                    }
                 }
                 self.unfocused_queue.push(ev);
                 if now.saturating_duration_since(self.last_unfocused_flush)
@@ -561,5 +569,37 @@ mod tests {
         assert!(!allow_focus_change(true, false));
         assert!(allow_focus_change(false, false));
         assert!(allow_focus_change(true, true));
+    }
+
+    #[test]
+    fn e4_uigate_offline_resync() {
+        let t0 = Instant::now();
+        let mut core = UiGateCore::new(UiGateMode::VisibleUnfocused, t0);
+        // 50 vfs_status ticks must coalesce to the latest while preserving save_event and fault!
+        for rev in 1..=50u64 {
+            let _ = core.push_event(
+                mk_ev("bridge:vfs_status", true, rev),
+                t0 + Duration::from_millis(rev),
+            );
+        }
+        let _ = core.push_event(
+            mk_ev("bridge:save_event", true, 51),
+            t0 + Duration::from_millis(60),
+        );
+        let _ = core.push_event(
+            mk_ev("bridge:fault", true, 52),
+            t0 + Duration::from_millis(70),
+        );
+        let flushed = core.poll_unfocused_flush(t0 + Duration::from_millis(600));
+        let vfs_count = flushed
+            .iter()
+            .filter(|e| e.event_name == "bridge:vfs_status")
+            .count();
+        assert_eq!(
+            vfs_count, 1,
+            "bridge:vfs_status must coalesce in VisibleUnfocused"
+        );
+        assert!(flushed.iter().any(|e| e.event_name == "bridge:save_event"));
+        assert!(flushed.iter().any(|e| e.event_name == "bridge:fault"));
     }
 }

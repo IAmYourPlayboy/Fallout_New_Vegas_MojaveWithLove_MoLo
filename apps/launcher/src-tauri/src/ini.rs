@@ -379,7 +379,7 @@ fn write_ini_pair_transactional(
     if was_ini_readonly {
         set_file_readonly(ini_path, false)?;
     }
-    if let Err(err) = atomic_write_bytes(ini_path, new_ini_bytes) {
+    if let Err(err) = atomic_write_bytes(ini_path, new_ini_bytes, true) {
         if was_ini_readonly {
             let _ = set_file_readonly(ini_path, true);
         }
@@ -388,7 +388,7 @@ fn write_ini_pair_transactional(
 
     if was_prefs_readonly {
         if let Err(err) = set_file_readonly(prefs_path, false) {
-            let _ = atomic_write_bytes(ini_path, orig_ini_bytes);
+            let _ = atomic_write_bytes(ini_path, orig_ini_bytes, true);
             if was_ini_readonly {
                 let _ = set_file_readonly(ini_path, true);
             }
@@ -396,9 +396,9 @@ fn write_ini_pair_transactional(
         }
     }
 
-    if let Err(err) = atomic_write_bytes(prefs_path, new_prefs_bytes) {
+    if let Err(err) = atomic_write_bytes(prefs_path, new_prefs_bytes, true) {
         let _ = set_file_readonly(ini_path, false);
-        let _ = atomic_write_bytes(ini_path, orig_ini_bytes);
+        let _ = atomic_write_bytes(ini_path, orig_ini_bytes, true);
         if was_ini_readonly {
             let _ = set_file_readonly(ini_path, true);
         }
@@ -574,7 +574,7 @@ pub fn restore_ini_backup_in_dir(
         if was_ini_readonly {
             set_file_readonly(&ini_path, false)?;
         }
-        if let Err(err) = atomic_write_bytes(&ini_path, &bytes) {
+        if let Err(err) = atomic_write_bytes(&ini_path, &bytes, true) {
             if was_ini_readonly {
                 let _ = set_file_readonly(&ini_path, true);
             }
@@ -587,7 +587,7 @@ pub fn restore_ini_backup_in_dir(
         if was_prefs_readonly {
             if let Err(err) = set_file_readonly(&prefs_path, false) {
                 if let Some(ref prev) = prev_ini_bytes {
-                    let _ = atomic_write_bytes(&ini_path, prev);
+                    let _ = atomic_write_bytes(&ini_path, prev, true);
                 } else if bak_ini.is_file() {
                     let _ = fs::remove_file(&ini_path);
                 }
@@ -597,10 +597,10 @@ pub fn restore_ini_backup_in_dir(
                 return Err(err);
             }
         }
-        if let Err(err) = atomic_write_bytes(&prefs_path, &bytes) {
+        if let Err(err) = atomic_write_bytes(&prefs_path, &bytes, true) {
             if let Some(ref prev) = prev_ini_bytes {
                 let _ = set_file_readonly(&ini_path, false);
-                let _ = atomic_write_bytes(&ini_path, prev);
+                let _ = atomic_write_bytes(&ini_path, prev, true);
             } else if bak_ini.is_file() {
                 let _ = set_file_readonly(&ini_path, false);
                 let _ = fs::remove_file(&ini_path);

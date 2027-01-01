@@ -167,7 +167,7 @@ pub fn load_net_cache(data_dir: &Path, server_url: &str) -> NetCache {
 pub fn save_net_cache(data_dir: &Path, server_url: &str, cache: &NetCache) -> Result<(), String> {
     let path = url_scope_dir(data_dir, server_url).join("net-cache.json");
     let json = serde_json::to_vec_pretty(cache).map_err(|e| format!("serialize net-cache: {e}"))?;
-    atomic_write_bytes(&path, &json).map_err(|e| format!("write net-cache: {e}"))
+    atomic_write_bytes(&path, &json, true).map_err(|e| format!("write net-cache: {e}"))
 }
 
 pub fn load_stored_session(data_dir: &Path, server_url: &str) -> Option<StoredSession> {
@@ -183,7 +183,7 @@ pub fn save_stored_session(
 ) -> Result<(), String> {
     let path = url_scope_dir(data_dir, server_url).join("net-session.json");
     let json = serde_json::to_vec(session).map_err(|e| format!("serialize net-session: {e}"))?;
-    atomic_write_bytes(&path, &json).map_err(|e| format!("write net-session: {e}"))
+    atomic_write_bytes(&path, &json, true).map_err(|e| format!("write net-session: {e}"))
 }
 
 pub fn delete_stored_session(data_dir: &Path, server_url: &str) {
