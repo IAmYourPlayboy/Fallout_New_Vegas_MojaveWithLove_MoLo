@@ -9,11 +9,13 @@
 #include <Windows.h>
 #include <winternl.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "molo/vfs_hooks.hpp"
@@ -69,6 +71,8 @@ using NtQueryDirectoryFileFn = NTSTATUS(NTAPI*)(
 using NtQueryDirectoryFileExFn = NTSTATUS(NTAPI*)(
     HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG, ULONG,
     PUNICODE_STRING);
+using NtSetInformationFileFn = NTSTATUS(NTAPI*)(
+    HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
 using NtCloseFn = NTSTATUS(NTAPI*)(HANDLE);
 
 struct NtApi {
@@ -78,6 +82,7 @@ struct NtApi {
     NtQueryFullAttributesFileFn query_full_attrs = nullptr;
     NtQueryDirectoryFileFn query_dir = nullptr;
     NtQueryDirectoryFileExFn query_dir_ex = nullptr;
+    NtSetInformationFileFn set_info = nullptr;
     NtCloseFn close = nullptr;
 
     NtApi() {
@@ -92,6 +97,8 @@ struct NtApi {
             reinterpret_cast<NtQueryDirectoryFileFn>(::GetProcAddress(ntdll, "NtQueryDirectoryFile"));
         query_dir_ex = reinterpret_cast<NtQueryDirectoryFileExFn>(
             ::GetProcAddress(ntdll, "NtQueryDirectoryFileEx"));
+        set_info =
+            reinterpret_cast<NtSetInformationFileFn>(::GetProcAddress(ntdll, "NtSetInformationFile"));
         close = reinterpret_cast<NtCloseFn>(::GetProcAddress(ntdll, "NtClose"));
     }
 };
@@ -706,4 +713,172 @@ TEST_CASE("B7: NtQueryDirectoryFile/Ex merges 3 layers across all 8 info classes
         REQUIRE(saw_ini);
         ::CloseHandle(docs_h);
     }
+}
+
+TEST_CASE("B4: 2-handle OverwritePathState anti-zombie, protected Disposition/POSIX rollback, and passive Saves ring",
+          "[b4_two_handle_anti_zombie]") {
+    VfsTestSandbox sb(L"b4");
+    NtApi nt;
+
+    // 1. Trigger CoW on lower existing.txt -> now present in BOTH game_data and overwrite\Data
+    {
+        HANDLE h = ::CreateFileW(
+            (sb.game_data / L"existing.txt").c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        REQUIRE(::WriteFile(h, "COW_COPY", 8, &w, nullptr) == TRUE);
+        ::CloseHandle(h);
+        REQUIRE(ExistsPhysical(sb.overwrite_dir / L"Data" / L"existing.txt"));
+    }
+
+    // 2. 2-handle anti-zombie (Review Focus #1):
+    //    Handle A opens with FILE_DELETE_ON_CLOSE; Handle B opens concurrently.
+    //    Close A first -> delete_pending latched, NOT yet whited out; Close B -> open_count 1->0 -> whiteout!
+    {
+        std::wstring nt_p = ToNtPath(sb.game_data / L"existing.txt");
+        UNICODE_STRING u{};
+        u.Buffer = nt_p.data();
+        u.Length = static_cast<USHORT>(nt_p.size() * sizeof(wchar_t));
+        u.MaximumLength = static_cast<USHORT>((nt_p.size() + 1) * sizeof(wchar_t));
+        OBJECT_ATTRIBUTES oa{};
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+        IO_STATUS_BLOCK iosb{};
+
+        HANDLE hA = nullptr;
+        REQUIRE(NT_SUCCESS(nt.create_file(
+            &hA, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, nullptr,
+            FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN, FILE_DELETE_ON_CLOSE | FILE_NON_DIRECTORY_FILE, nullptr, 0)));
+
+        HANDLE hB = nullptr;
+        REQUIRE(NT_SUCCESS(nt.open_file(
+            &hB, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE)));
+
+        // Close A while B is still open: whiteout MUST NOT happen prematurely!
+        nt.close(hA);
+        REQUIRE(ActiveOverwritePathStateCount() >= 1);
+
+        // Close B -> open_count drops 1->0 -> NTFS deletes overwrite copy -> whiteout prevents lower zombie resurrection!
+        nt.close(hB);
+        REQUIRE(ActiveOverwritePathStateCount() == 0);
+
+        FILE_BASIC_INFORMATION_LOCAL basic{};
+        REQUIRE(nt.query_attrs(&oa, &basic) == kStatusObjectNameNotFound);
+        // Physical lower file in <GameDir>\Data MUST remain untouched!
+        REQUIRE(ReadBytesRaw(sb.game_data / L"existing.txt") == "LOWER_EXISTING");
+    }
+
+    // 3. Protected handle FileDispositionInformation (13) & FileDispositionInformationEx (64) POSIX + rollback
+    {
+        std::wstring nt_p = ToNtPath(sb.game_data / L"FalloutNV.esm");
+        UNICODE_STRING u{};
+        u.Buffer = nt_p.data();
+        u.Length = static_cast<USHORT>(nt_p.size() * sizeof(wchar_t));
+        u.MaximumLength = static_cast<USHORT>((nt_p.size() + 1) * sizeof(wchar_t));
+        OBJECT_ATTRIBUTES oa{};
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+        IO_STATUS_BLOCK iosb{};
+
+        // Without DELETE access -> STATUS_ACCESS_DENIED
+        HANDLE hNoDel = nullptr;
+        REQUIRE(NT_SUCCESS(nt.open_file(
+            &hNoDel, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE)));
+        uint8_t del_flag = 1;
+        REQUIRE(nt.set_info(hNoDel, &iosb, &del_flag, sizeof(del_flag), 13) ==
+                static_cast<NTSTATUS>(0xC0000022L));
+        nt.close(hNoDel);
+
+        // With DELETE access -> POSIX_SEMANTICS commits immediate whiteout, then DO_NOT_DELETE rolls it back!
+        HANDLE hDel = nullptr;
+        REQUIRE(NT_SUCCESS(nt.open_file(
+            &hDel, DELETE | SYNCHRONIZE, &oa, &iosb,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE)));
+        uint32_t posix_del = 0x3;  // FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        REQUIRE(NT_SUCCESS(nt.set_info(hDel, &iosb, &posix_del, sizeof(posix_del), 64)));
+
+        FILE_BASIC_INFORMATION_LOCAL basic{};
+        REQUIRE(nt.query_attrs(&oa, &basic) == kStatusObjectNameNotFound);
+
+        uint32_t undo_del = 0x0;  // FILE_DISPOSITION_FLAG_DO_NOT_DELETE
+        REQUIRE(NT_SUCCESS(nt.set_info(hDel, &iosb, &undo_del, sizeof(undo_del), 64)));
+        REQUIRE(NT_SUCCESS(nt.query_attrs(&oa, &basic)));
+        nt.close(hDel);
+        REQUIRE(NT_SUCCESS(nt.query_attrs(&oa, &basic)));
+        REQUIRE(ReadBytesRaw(sb.game_data / L"FalloutNV.esm") == "ESM_ORIGINAL_CONTENT");
+    }
+
+    // 4. Passive Saves\ ring: write-close emits save.event; .tmp and read-only open emit 0 events
+    {
+        (void)DrainPendingSaveEvents();
+        HANDLE hSave = ::CreateFileW(
+            (sb.saves_dir / L"Save1.fos").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hSave != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        ::WriteFile(hSave, "FO3SAVEGAME", 11, &w, nullptr);
+        ::CloseHandle(hSave);
+
+        const auto evs = DrainPendingSaveEvents();
+        REQUIRE(evs.size() == 1);
+        REQUIRE(evs[0].event_kind == "saved");
+        REQUIRE(evs[0].source == "vfs_ntclose");
+
+        // .tmp write-close -> ignored
+        HANDLE hTmp = ::CreateFileW(
+            (sb.saves_dir / L"Save2.fos.tmp").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hTmp != INVALID_HANDLE_VALUE);
+        ::CloseHandle(hTmp);
+        REQUIRE(DrainPendingSaveEvents().empty());
+
+        // Read-only open (Load Menu) -> ignored
+        HANDLE hRo = ::CreateFileW(
+            (sb.saves_dir / L"Save1.fos").c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(hRo != INVALID_HANDLE_VALUE);
+        ::CloseHandle(hRo);
+        REQUIRE(DrainPendingSaveEvents().empty());
+    }
+}
+
+TEST_CASE("B9: 16-thread x 6250-op (100k ops) VFS stress completes with 0 leaks and 0 deadlocks",
+          "[b9_multithread_100k_stress]") {
+    VfsTestSandbox sb(L"b9");
+    constexpr int kThreads = 16;
+    constexpr int kOpsPerThread = 6250;
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            const std::filesystem::path target_ro = sb.game_data / L"FalloutNV.esm";
+            const std::filesystem::path target_ini = sb.docs_ini / L"Fallout.ini";
+            for (int i = 0; i < kOpsPerThread; ++i) {
+                const auto& p = ((i + t) % 2 == 0) ? target_ro : target_ini;
+                HANDLE h = ::CreateFileW(
+                    p.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                ::CloseHandle(h);
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    REQUIRE(failures.load() == 0);
+    REQUIRE(ActiveVfsHandleCount() == 0);
+    REQUIRE(ActiveOverwritePathStateCount() == 0);
+    REQUIRE((PhysicalAttrs(sb.docs_ini / L"Fallout.ini") & FILE_ATTRIBUTE_READONLY) != 0);
 }

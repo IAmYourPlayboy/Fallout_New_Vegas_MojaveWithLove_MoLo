@@ -1710,14 +1710,217 @@ NTSTATUS NTAPI DetourNtQueryDirectoryFileEx(
     return st;
 }
 
+bool DoesLowerLayerExist(
+    ImmortalVfsRuntime& rt,
+    Zone zone,
+    std::wstring_view folded_rel) {
+    if (!IsProtectedZone(zone)) {
+        return false;
+    }
+    std::vector<std::wstring> cands;
+    {
+        ::AcquireSRWLockShared(&rt.srwlock);
+        const auto* layer_vec = (zone == Zone::GameData)     ? &rt.data_layers
+                                : (zone == Zone::DocsIni)    ? &rt.docs_ini_layers
+                                : (zone == Zone::PluginsTxt) ? &rt.plugins_txt_layers
+                                                             : nullptr;
+        if (layer_vec != nullptr) {
+            cands.reserve(layer_vec->size() + 1);
+            for (auto it = layer_vec->rbegin(); it != layer_vec->rend(); ++it) {
+                std::wstring p = it->source_nt_prefix;
+                if (!folded_rel.empty()) {
+                    p.push_back(L'\\');
+                    p.append(folded_rel);
+                }
+                cands.push_back(std::move(p));
+            }
+        }
+        const std::wstring base = BuildBaseLowerNtPath(rt, zone, folded_rel);
+        if (!base.empty()) {
+            cands.push_back(base);
+        }
+        ::ReleaseSRWLockShared(&rt.srwlock);
+    }
+    for (const auto& c : cands) {
+        if (QueryPhysicalAttrsRaw(c)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsIgnoredSaveSuffix(std::wstring_view folded_rel) noexcept {
+    auto ends_with = [](std::wstring_view s, std::wstring_view suf) noexcept {
+        return s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf;
+    };
+    return ends_with(folded_rel, L".tmp") || ends_with(folded_rel, L".bak");
+}
+
+void PushSaveEvent(ImmortalVfsRuntime& rt, std::string kind, std::wstring_view nt_path) {
+    VfsSaveEvent ev{};
+    ev.event_kind = std::move(kind);
+    ev.path_utf8 = WideToUtf8(Win32FromNtPath(nt_path));
+    ev.source = "vfs_ntclose";
+    ::AcquireSRWLockExclusive(&rt.save_ring_lock);
+    if (rt.save_events.size() >= 64) {
+        rt.save_events.pop_front();
+    }
+    rt.save_events.push_back(std::move(ev));
+    ::ReleaseSRWLockExclusive(&rt.save_ring_lock);
+}
+
+// POD-only SEH helper to parse FileDispositionInformation (13) / FileDispositionInformationEx (64).
+NTSTATUS SehReadDispositionPod(
+    const void* buf,
+    ULONG len,
+    ULONG info_class,
+    bool* out_want_delete,
+    bool* out_posix) noexcept {
+    if (buf == nullptr) {
+        return kStatusAccessViolation;
+    }
+    __try {
+        if (info_class == 13) {
+            if (len < 1) {
+                return kStatusInfoLengthMismatch;
+            }
+            *out_want_delete = (*static_cast<const uint8_t*>(buf) != 0);
+            *out_posix = false;
+            return kStatusSuccess;
+        }
+        if (info_class == 64) {
+            if (len < sizeof(uint32_t)) {
+                return kStatusInfoLengthMismatch;
+            }
+            uint32_t flags = 0;
+            std::memcpy(&flags, buf, sizeof(flags));
+            *out_want_delete = (flags & 0x1U) != 0;
+            *out_posix = (flags & 0x2U) != 0;
+            return kStatusSuccess;
+        }
+        return kStatusInfoLengthMismatch;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kStatusAccessViolation;
+    }
+}
+
 NTSTATUS NTAPI DetourNtSetInformationFile(
     HANDLE FileHandle,
     PIO_STATUS_BLOCK IoStatusBlock,
     PVOID FileInformation,
     ULONG Length,
     ULONG FileInformationClass) {
-    return g_orig_NtSetInformationFile.load(std::memory_order_acquire)(
-        FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    const auto orig = g_orig_NtSetInformationFile.load(std::memory_order_acquire);
+    if (!g_vfs_armed.load(std::memory_order_acquire) || IsDllShutdownInProgress() ||
+        IsVfsReentrant() || FileHandle == nullptr) {
+        return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    }
+
+    auto* rt = g_runtime.load(std::memory_order_acquire);
+    if (rt == nullptr) {
+        return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+    }
+
+    // Hook #7a: FileDispositionInformation (13) & FileDispositionInformationEx (64)
+    if (FileInformationClass == 13 || FileInformationClass == 64) {
+        bool is_tracked = false;
+        bool is_protected = false;
+        bool is_overwrite = false;
+        bool req_delete = false;
+        bool opened_del_on_close = false;
+        bool prev_whiteout_committed = false;
+        Zone vzone = Zone::Passthrough;
+        std::wstring vrel;
+
+        {
+            ::AcquireSRWLockShared(&rt->srwlock);
+            const auto it = rt->handle_table.find(FileHandle);
+            if (it != rt->handle_table.end() &&
+                (it->second.is_protected || it->second.is_overwrite)) {
+                is_tracked = true;
+                is_protected = it->second.is_protected;
+                is_overwrite = it->second.is_overwrite;
+                req_delete = it->second.requested_delete;
+                opened_del_on_close = it->second.opened_delete_on_close;
+                prev_whiteout_committed = it->second.whiteout_committed;
+                vzone = it->second.virtual_zone;
+                vrel = it->second.folded_virtual_rel;
+            }
+            ::ReleaseSRWLockShared(&rt->srwlock);
+        }
+
+        if (!is_tracked) {
+            return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+        }
+
+        bool want_delete = false;
+        bool posix = false;
+        const NTSTATUS parse_st =
+            SehReadDispositionPod(FileInformation, Length, FileInformationClass, &want_delete, &posix);
+        if (!NT_SUCCESS(parse_st)) {
+            return parse_st;
+        }
+
+        if (is_protected) {
+            if (!req_delete) {
+                return kStatusAccessDenied;
+            }
+            bool new_whiteout_committed = prev_whiteout_committed;
+            if (want_delete && posix) {
+                AddWhiteout(*rt, vzone, vrel);
+                new_whiteout_committed = true;
+            } else if (!want_delete && prev_whiteout_committed && !opened_del_on_close) {
+                ClearWhiteout(*rt, vzone, vrel);
+                new_whiteout_committed = false;
+            }
+            ::AcquireSRWLockExclusive(&rt->srwlock);
+            const auto it = rt->handle_table.find(FileHandle);
+            if (it != rt->handle_table.end()) {
+                it->second.delete_on_close = want_delete;
+                it->second.whiteout_committed = new_whiteout_committed;
+            }
+            ::ReleaseSRWLockExclusive(&rt->srwlock);
+
+            if (IoStatusBlock != nullptr) {
+                (void)SehWriteDirBufferPod(nullptr, nullptr, 0, IoStatusBlock, kStatusSuccess);
+            }
+            return kStatusSuccess;
+        }
+
+        if (is_overwrite) {
+            const NTSTATUS st =
+                orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
+            if (NT_SUCCESS(st)) {
+                bool commit_now = false;
+                bool rollback_now = false;
+                if (want_delete && posix && IsProtectedZone(vzone) &&
+                    DoesLowerLayerExist(*rt, vzone, vrel)) {
+                    AddWhiteout(*rt, vzone, vrel);
+                    commit_now = true;
+                } else if (!want_delete && prev_whiteout_committed && !opened_del_on_close &&
+                           IsProtectedZone(vzone)) {
+                    ClearWhiteout(*rt, vzone, vrel);
+                    rollback_now = true;
+                }
+                ::AcquireSRWLockExclusive(&rt->srwlock);
+                const auto it = rt->handle_table.find(FileHandle);
+                if (it != rt->handle_table.end()) {
+                    if (it->second.ow_state != nullptr) {
+                        it->second.ow_state->delete_pending = want_delete;
+                    }
+                    if (commit_now) {
+                        it->second.whiteout_committed = true;
+                    } else if (rollback_now) {
+                        it->second.whiteout_committed = false;
+                    }
+                }
+                ::ReleaseSRWLockExclusive(&rt->srwlock);
+            }
+            return st;
+        }
+    }
+
+    return orig(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass);
 }
 
 NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
@@ -1769,6 +1972,9 @@ NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
     }
 
     if (slot.is_overwrite && slot.ow_state != nullptr) {
+        bool reached_zero = false;
+        bool was_delete_pending = false;
+
         ::AcquireSRWLockExclusive(&rt->srwlock);
         if (slot.opened_delete_on_close) {
             slot.ow_state->delete_pending = true;
@@ -1776,8 +1982,9 @@ NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
         if (slot.ow_state->open_count > 0) {
             slot.ow_state->open_count -= 1;
         }
-        const bool reached_zero = (slot.ow_state->open_count == 0);
+        reached_zero = (slot.ow_state->open_count == 0);
         if (reached_zero) {
+            was_delete_pending = slot.ow_state->delete_pending;
             const std::wstring key(slot.ow_state->folded_path, slot.ow_state->folded_len);
             const auto map_it = rt->ow_path_map.find(key);
             if (map_it != rt->ow_path_map.end() && map_it->second == slot.ow_state) {
@@ -1786,6 +1993,20 @@ NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
             rt->ow_pool.Release(slot.ow_state);
         }
         ::ReleaseSRWLockExclusive(&rt->srwlock);
+
+        // Strictly OUTSIDE g_vfs_srwlock: verify overwrite file vanished on NTFS before committing anti-zombie whiteout!
+        if (reached_zero && was_delete_pending && !slot.whiteout_committed &&
+            IsProtectedZone(slot.virtual_zone)) {
+            if (!QueryPhysicalAttrsRaw(slot.physical_nt) &&
+                DoesLowerLayerExist(*rt, slot.virtual_zone, slot.folded_virtual_rel)) {
+                AddWhiteout(*rt, slot.virtual_zone, slot.folded_virtual_rel);
+            }
+        }
+    }
+
+    if (slot.is_saves_write && !slot.folded_virtual_rel.empty() &&
+        !IsIgnoredSaveSuffix(slot.folded_virtual_rel)) {
+        PushSaveEvent(*rt, "saved", slot.physical_nt);
     }
 
     return st;

@@ -211,3 +211,5 @@ add_test(NAME b1_creating_dispositions COMMAND molo_vfs_tests "[b1_creating_disp
 add_test(NAME b2_maximum_allowed_no_cow COMMAND molo_vfs_tests "[b2_maximum_allowed_no_cow]")
 add_test(NAME b3_dispositions_and_posix_whiteout COMMAND molo_vfs_tests "[b3_dispositions_and_posix_whiteout]")
 add_test(NAME b7_query_directory_all_8_classes COMMAND molo_vfs_tests "[b7_query_directory_all_8_classes]")
+add_test(NAME b4_two_handle_anti_zombie COMMAND molo_vfs_tests "[b4_two_handle_anti_zombie]")
+add_test(NAME b9_multithread_100k_stress COMMAND molo_vfs_tests "[b9_multithread_100k_stress]")
