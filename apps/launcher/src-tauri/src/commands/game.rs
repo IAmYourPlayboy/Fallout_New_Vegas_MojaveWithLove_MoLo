@@ -12,15 +12,18 @@ use tokio::sync::{mpsc, Mutex};
 use crate::config::{load_config, normalize_windows_path_key, save_config};
 use crate::discovery::plugins::default_plugins_txt_path;
 use crate::discovery::{
-    discover_all, inspect_installation, list_plugins_for_dir, GameInstallation, PluginEntry,
+    discover_all, inspect_installation, list_plugins_for_dir, Edition, GameInstallation,
+    PluginEntry,
 };
 use crate::fos::FosActivitySource;
 use crate::ipc::pipe_server::{spawn_named_pipe_server, PipeServerEvent};
 use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
 use crate::launcher::bootstrap::{
-    now_unix_ms, remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper,
-    select_launch_mode, wait_for_process_exit, write_session_handshake, BridgeConnectionState,
-    BridgeSnapshot, LaunchGuard, LaunchResult, PingResult, SessionHandshakeFile,
+    check_steam_active_process, find_process_by_exact_path, now_unix_ms,
+    remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper, select_launch_mode,
+    spawn_named_dump_watcher, wait_for_process_exit, write_session_handshake,
+    BridgeConnectionState, BridgeSnapshot, LaunchGuard, LaunchMode, LaunchResult, PingResult,
+    SessionHandshakeFile,
 };
 use crate::net::actor::NetHandle;
 use crate::net::ui_gate::UiGateHandle;
@@ -219,6 +222,12 @@ pub async fn launch_game(
         );
     }
 
+    if matches!(inst.edition, Edition::SteamPCR | Edition::SteamWW) {
+        if let Err(err) = check_steam_active_process() {
+            return Err(err.to_string());
+        }
+    }
+
     {
         let mut guard = state.guard.lock().await;
         guard.try_begin_launch().map_err(|e| e.to_string())?;
@@ -323,16 +332,17 @@ pub async fn launch_game(
         None => None,
     };
 
-    let handshake = SessionHandshakeFile {
-        session_id: session_id.clone(),
-        pipe_name: pipe_name.clone(),
-        edition: inst.edition.as_str().to_string(),
-        expected_exe_path: inst.exe_path.clone(),
-        expires_at_unix_ms: now_unix_ms().saturating_add(60_000),
-        config_path: runtime_config_path
+    let handshake = SessionHandshakeFile::new_direct(
+        session_id.clone(),
+        pipe_name.clone(),
+        inst.edition.as_str(),
+        inst.exe_path.clone(),
+        now_unix_ms().saturating_add(60_000),
+        runtime_config_path
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
-    };
+        None,
+    );
     if let Err(err) = write_session_handshake(&state.data_dir, &handshake) {
         fail_launch(
             ui_gate_opt.as_ref(),
@@ -410,189 +420,406 @@ pub async fn launch_game(
     let pipe_arc = Arc::clone(&state.active_pipe);
     let in_game_arc = Arc::clone(&state.in_game);
     let fos_arc = Arc::clone(&state.fos_source);
-    let pipe_handle_bg = Arc::clone(&pipe_handle);
-    let session_id_bg = session_id.clone();
+    let mut pipe_handle_bg = Arc::clone(&pipe_handle);
+    let mut session_id_bg = session_id.clone();
     let data_dir = state.data_dir.clone();
+    let inst_bg = inst.clone();
+    let bootstrapper_bg = bootstrapper.clone();
+    let core_dll_bg = core_dll.clone();
+    let runtime_cfg_bg = runtime_config_path.clone();
+    let base_handshake = handshake.clone();
 
     tokio::spawn(async move {
         let mut got_hello = false;
-        let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-
-        let proc_exit_fut = wait_for_process_exit(pid);
-        tokio::pin!(proc_exit_fut);
+        let mut current_pid = pid;
+        let mut relaunch_attempted = false;
+        let launch_started = tokio::time::Instant::now();
+        let mut hello_deadline = launch_started + Duration::from_secs(25);
 
         let (final_state, reason) = loop {
-            let next = if !got_hello {
-                tokio::select! {
-                    ev = ev_rx.recv() => ev,
-                    code = &mut proc_exit_fut => {
-                        let code_str = code.map(|c| format!("код {c}")).unwrap_or_else(|| "неизвестный код".to_string());
-                        break (
-                            BridgeConnectionState::Error,
-                            format!("FalloutNV.exe (PID {pid}) завершился до подключения MoLo.Core ({code_str})."),
-                        );
+            let proc_exit_fut = wait_for_process_exit(current_pid);
+            tokio::pin!(proc_exit_fut);
+
+            let early_exit_code: Option<Option<u32>> = loop {
+                let next = if !got_hello {
+                    tokio::select! {
+                        ev = ev_rx.recv() => ev,
+                        code = &mut proc_exit_fut => {
+                            break Some(code);
+                        }
+                        _ = tokio::time::sleep_until(hello_deadline) => {
+                            break None;
+                        }
                     }
-                    _ = tokio::time::sleep_until(hello_deadline) => {
-                        break (
-                            BridgeConnectionState::Error,
-                            "Таймаут ожидания CoreHello от MoLo.Core.dll (25 сек)".to_string(),
-                        );
+                } else {
+                    ev_rx.recv().await
+                };
+
+                let Some(event) = next else {
+                    return_final(
+                        if got_hello {
+                            BridgeConnectionState::Disconnected
+                        } else {
+                            BridgeConnectionState::Error
+                        },
+                        "Канал IPC закрыт".to_string(),
+                        &in_game_arc,
+                        &fos_arc,
+                        net_opt.as_ref(),
+                        &data_dir,
+                        &session_id_bg,
+                        &pipe_arc,
+                        &pipe_handle_bg,
+                        &snap_arc,
+                        &guard_arc,
+                        ui_gate_opt.as_ref(),
+                    )
+                    .await;
+                    return;
+                };
+
+                match event {
+                    PipeServerEvent::Incoming(IpcEnvelope { message, .. }) => match message {
+                        IpcMessage::CoreHello(hello) => {
+                            got_hello = true;
+                            remove_session_handshake_for(&data_dir, &session_id_bg);
+                            guard_arc.lock().await.mark_connected();
+                            let hello_ed = EditionWire::from_edition_str(&hello.edition) as u8;
+                            fos_arc.set_in_game(true, hello_ed);
+                            let _ = fos_arc.refresh_if_due(true).await;
+                            if let Some(ref n) = net_opt {
+                                n.notify_activity_changed().await;
+                            }
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                snap.state = BridgeConnectionState::Connected;
+                                snap.pid = Some(hello.pid);
+                                snap.hello = Some(hello.clone());
+                                snap.message = Some("Мост MoLo.Core активен".to_string());
+                                snap.state_rev
+                            };
+                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:hello", rev, &hello);
+                            emit_via_gate(
+                                ui_gate_opt.as_ref(),
+                                "bridge:status",
+                                rev,
+                                &BridgeStatusEvent {
+                                    state_rev: rev,
+                                    state: BridgeConnectionState::Connected,
+                                    pid: Some(hello.pid),
+                                    message: Some("Мост MoLo.Core активен".to_string()),
+                                },
+                            );
+                        }
+                        IpcMessage::Heartbeat(hb) => {
+                            let (count, rev) = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                snap.heartbeat_count = snap.heartbeat_count.saturating_add(1);
+                                snap.last_uptime_ms = Some(hb.uptime_ms);
+                                (snap.heartbeat_count, snap.state_rev)
+                            };
+                            emit_via_gate(
+                                ui_gate_opt.as_ref(),
+                                "bridge:heartbeat",
+                                rev,
+                                &HeartbeatEvent {
+                                    state_rev: rev,
+                                    uptime_ms: hb.uptime_ms,
+                                    active_modules: hb.active_modules,
+                                    count,
+                                },
+                            );
+                        }
+                        IpcMessage::LogEvent(log_ev) => {
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                if snap.logs.len() >= MAX_STORED_LOGS {
+                                    snap.logs.pop_front();
+                                }
+                                snap.logs.push_back(log_ev.clone());
+                                snap.state_rev
+                            };
+                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
+                        }
+                        IpcMessage::Pong(_) | IpcMessage::Ping(_) => {}
+                        IpcMessage::CoreShutdown(bye) => {
+                            return_final(
+                                BridgeConnectionState::Disconnected,
+                                format!("Игра завершена ({})", bye.reason),
+                                &in_game_arc,
+                                &fos_arc,
+                                net_opt.as_ref(),
+                                &data_dir,
+                                &session_id_bg,
+                                &pipe_arc,
+                                &pipe_handle_bg,
+                                &snap_arc,
+                                &guard_arc,
+                                ui_gate_opt.as_ref(),
+                            )
+                            .await;
+                            return;
+                        }
+                    },
+                    PipeServerEvent::Disconnected(reason) => {
+                        let st = if got_hello {
+                            BridgeConnectionState::Disconnected
+                        } else {
+                            BridgeConnectionState::Error
+                        };
+                        return_final(
+                            st,
+                            reason,
+                            &in_game_arc,
+                            &fos_arc,
+                            net_opt.as_ref(),
+                            &data_dir,
+                            &session_id_bg,
+                            &pipe_arc,
+                            &pipe_handle_bg,
+                            &snap_arc,
+                            &guard_arc,
+                            ui_gate_opt.as_ref(),
+                        )
+                        .await;
+                        return;
                     }
                 }
-            } else {
-                ev_rx.recv().await
             };
 
-            let Some(event) = next else {
+            let Some(code) = early_exit_code else {
                 break (
-                    if got_hello {
-                        BridgeConnectionState::Disconnected
-                    } else {
-                        BridgeConnectionState::Error
-                    },
-                    "Канал IPC закрыт".to_string(),
+                    BridgeConnectionState::Error,
+                    "Таймаут ожидания CoreHello от MoLo.Core.dll (25 сек)".to_string(),
                 );
             };
 
-            match event {
-                PipeServerEvent::Incoming(IpcEnvelope { message, .. }) => match message {
-                    IpcMessage::CoreHello(hello) => {
-                        got_hello = true;
-                        remove_session_handshake_for(&data_dir, &session_id_bg);
-                        guard_arc.lock().await.mark_connected();
-                        let hello_ed = EditionWire::from_edition_str(&hello.edition) as u8;
-                        fos_arc.set_in_game(true, hello_ed);
-                        let _ = fos_arc.refresh_if_due(true).await;
-                        if let Some(ref n) = net_opt {
-                            n.notify_activity_changed().await;
-                        }
-                        let rev = {
-                            let mut snap = snap_arc.lock().await;
-                            snap.state_rev = snap.state_rev.saturating_add(1);
-                            snap.state = BridgeConnectionState::Connected;
-                            snap.pid = Some(hello.pid);
-                            snap.hello = Some(hello.clone());
-                            snap.message = Some("Мост MoLo.Core активен".to_string());
-                            snap.state_rev
-                        };
-                        emit_via_gate(ui_gate_opt.as_ref(), "bridge:hello", rev, &hello);
-                        emit_via_gate(
-                            ui_gate_opt.as_ref(),
-                            "bridge:status",
-                            rev,
-                            &BridgeStatusEvent {
-                                state_rev: rev,
-                                state: BridgeConnectionState::Connected,
-                                pid: Some(hello.pid),
-                                message: Some("Мост MoLo.Core активен".to_string()),
-                            },
-                        );
-                    }
-                    IpcMessage::Heartbeat(hb) => {
-                        let (count, rev) = {
-                            let mut snap = snap_arc.lock().await;
-                            snap.state_rev = snap.state_rev.saturating_add(1);
-                            snap.heartbeat_count = snap.heartbeat_count.saturating_add(1);
-                            snap.last_uptime_ms = Some(hb.uptime_ms);
-                            (snap.heartbeat_count, snap.state_rev)
-                        };
-                        emit_via_gate(
-                            ui_gate_opt.as_ref(),
-                            "bridge:heartbeat",
-                            rev,
-                            &HeartbeatEvent {
-                                state_rev: rev,
-                                uptime_ms: hb.uptime_ms,
-                                active_modules: hb.active_modules,
-                                count,
-                            },
-                        );
-                    }
-                    IpcMessage::LogEvent(log_ev) => {
-                        let rev = {
-                            let mut snap = snap_arc.lock().await;
-                            snap.state_rev = snap.state_rev.saturating_add(1);
-                            if snap.logs.len() >= MAX_STORED_LOGS {
-                                snap.logs.pop_front();
-                            }
-                            snap.logs.push_back(log_ev.clone());
-                            snap.state_rev
-                        };
-                        emit_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
-                    }
-                    IpcMessage::Pong(_) | IpcMessage::Ping(_) => {}
-                    IpcMessage::CoreShutdown(bye) => {
-                        break (
-                            BridgeConnectionState::Disconnected,
-                            format!("Игра завершена ({})", bye.reason),
-                        );
-                    }
-                },
-                PipeServerEvent::Disconnected(reason) => {
-                    let st = if got_hello {
-                        BridgeConnectionState::Disconnected
-                    } else {
-                        BridgeConnectionState::Error
-                    };
-                    break (st, reason);
-                }
-            }
-        };
-
-        in_game_arc.store(false, Ordering::Release);
-        fos_arc.set_in_game(false, 0);
-        if let Some(ref n) = net_opt {
-            n.notify_activity_changed().await;
-        }
-        remove_session_handshake_for(&data_dir, &session_id_bg);
-        {
-            let mut active = pipe_arc.lock().await;
-            if active
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &pipe_handle_bg))
+            // Automatic relaunch_attach / steam_attach fallback if Direct exited in < 5s before CoreHello
+            let is_steam = matches!(inst_bg.edition, Edition::SteamPCR | Edition::SteamWW);
+            if !got_hello
+                && !relaunch_attempted
+                && mode == LaunchMode::Direct
+                && is_steam
+                && launch_started.elapsed() < Duration::from_secs(5)
             {
-                if let Some(h) = active.take() {
-                    h.shutdown();
-                }
-            } else {
+                relaunch_attempted = true;
                 pipe_handle_bg.shutdown();
-            }
-        }
+                remove_session_handshake_for(&data_dir, &session_id_bg);
 
-        let rev = {
-            let mut snap = snap_arc.lock().await;
-            snap.state_rev = snap.state_rev.saturating_add(1);
-            snap.state = final_state;
-            snap.pid = None;
-            snap.message = Some(reason.clone());
-            snap.state_rev
-        };
-        {
-            let mut guard = guard_arc.lock().await;
-            if final_state == BridgeConnectionState::Disconnected {
-                guard.mark_disconnected();
-            } else {
-                guard.mark_failed();
+                // Keep LaunchGuard in Launching and poll 2.5s for SteamStub self-relaunched FalloutNV.exe
+                let mut found_pid = None;
+                let poll_end = tokio::time::Instant::now() + Duration::from_millis(2500);
+                while tokio::time::Instant::now() < poll_end {
+                    let exe_copy = inst_bg.exe_path.clone();
+                    let old_pid = current_pid;
+                    if let Ok(Some(new_pid)) = tokio::task::spawn_blocking(move || {
+                        find_process_by_exact_path(&exe_copy, Some(old_pid))
+                    })
+                    .await
+                    {
+                        found_pid = Some(new_pid);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+
+                let new_sid = uuid::Uuid::new_v4().to_string();
+                let new_pipe = format!(r"\\.\pipe\MoLo_IPC_{new_sid}");
+                let shm_name = format!(r"Local\MoLo_CrashShm_{new_sid}");
+                let req_name = format!(r"Local\MoLo_CrashReq_{new_sid}");
+                let done_name = format!(r"Local\MoLo_CrashDone_{new_sid}");
+                let dumps_dir = data_dir.join("dumps");
+
+                let (next_mode, next_hs) = if let Some(new_pid) = found_pid {
+                    let watcher_pid = spawn_named_dump_watcher(
+                        &bootstrapper_bg,
+                        new_pid,
+                        &shm_name,
+                        &req_name,
+                        &done_name,
+                        &dumps_dir,
+                    )
+                    .await
+                    .unwrap_or(0);
+                    (
+                        LaunchMode::RelaunchAttach { pid: new_pid },
+                        SessionHandshakeFile::for_relaunch_attach(
+                            &base_handshake,
+                            &new_sid,
+                            &new_pipe,
+                            new_pid,
+                            watcher_pid,
+                            &shm_name,
+                            &req_name,
+                            &done_name,
+                        ),
+                    )
+                } else {
+                    (
+                        LaunchMode::SteamAttach,
+                        SessionHandshakeFile::for_steam_attach(
+                            &base_handshake,
+                            &new_sid,
+                            &new_pipe,
+                            &shm_name,
+                            &req_name,
+                            &done_name,
+                        ),
+                    )
+                };
+
+                if let Err(err) = write_session_handshake(&data_dir, &next_hs) {
+                    break (
+                        BridgeConnectionState::Error,
+                        format!("Ошибка fallback active-session.json: {err}"),
+                    );
+                }
+                let (new_tx, new_rx) = mpsc::unbounded_channel();
+                let new_pipe_handle = match spawn_named_pipe_server(new_pipe.clone(), new_tx) {
+                    Ok(h) => Arc::new(h),
+                    Err(err) => {
+                        remove_session_handshake_for(&data_dir, &new_sid);
+                        break (
+                            BridgeConnectionState::Error,
+                            format!("Ошибка пересоздания IPC pipe: {err}"),
+                        );
+                    }
+                };
+                {
+                    let mut active = pipe_arc.lock().await;
+                    *active = Some(Arc::clone(&new_pipe_handle));
+                }
+                match run_bootstrapper(
+                    &bootstrapper_bg,
+                    &core_dll_bg,
+                    &inst_bg,
+                    next_mode,
+                    &new_sid,
+                    &new_pipe,
+                    &data_dir,
+                    runtime_cfg_bg.as_deref(),
+                )
+                .await
+                {
+                    Ok(attached_pid) => {
+                        session_id_bg = new_sid;
+                        pipe_handle_bg = new_pipe_handle;
+                        ev_rx = new_rx;
+                        current_pid = attached_pid;
+                        hello_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+                        continue;
+                    }
+                    Err(err) => {
+                        new_pipe_handle.shutdown();
+                        remove_session_handshake_for(&data_dir, &new_sid);
+                        break (
+                            BridgeConnectionState::Error,
+                            format!("Ошибка fallback-подключения ({next_mode:?}): {err}"),
+                        );
+                    }
+                }
             }
-        }
-        emit_via_gate(
+
+            let code_str = code
+                .map(|c| format!("код {c}"))
+                .unwrap_or_else(|| "неизвестный код".to_string());
+            break (
+                BridgeConnectionState::Error,
+                format!(
+                    "FalloutNV.exe (PID {current_pid}) завершился до подключения MoLo.Core ({code_str})."
+                ),
+            );
+        };
+
+        return_final(
+            final_state,
+            reason,
+            &in_game_arc,
+            &fos_arc,
+            net_opt.as_ref(),
+            &data_dir,
+            &session_id_bg,
+            &pipe_arc,
+            &pipe_handle_bg,
+            &snap_arc,
+            &guard_arc,
             ui_gate_opt.as_ref(),
-            "bridge:status",
-            rev,
-            &BridgeStatusEvent {
-                state_rev: rev,
-                state: final_state,
-                pid: None,
-                message: Some(reason),
-            },
-        );
+        )
+        .await;
     });
 
     Ok(LaunchResult {
         session_id,
         pid,
-        mode,
+        mode: mode.as_wire_str().to_string(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn return_final(
+    final_state: BridgeConnectionState,
+    reason: String,
+    in_game_arc: &Arc<std::sync::atomic::AtomicBool>,
+    fos_arc: &Arc<FosActivitySource>,
+    net_opt: Option<&NetHandle>,
+    data_dir: &std::path::Path,
+    session_id_bg: &str,
+    pipe_arc: &Arc<Mutex<Option<Arc<crate::ipc::pipe_server::PipeSessionHandle>>>>,
+    pipe_handle_bg: &Arc<crate::ipc::pipe_server::PipeSessionHandle>,
+    snap_arc: &Arc<Mutex<BridgeSnapshot>>,
+    guard_arc: &Arc<Mutex<LaunchGuard>>,
+    ui_gate_opt: Option<&UiGateHandle>,
+) {
+    in_game_arc.store(false, Ordering::Release);
+    fos_arc.set_in_game(false, 0);
+    if let Some(n) = net_opt {
+        n.notify_activity_changed().await;
+    }
+    remove_session_handshake_for(data_dir, session_id_bg);
+    {
+        let mut active = pipe_arc.lock().await;
+        if active
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, pipe_handle_bg))
+        {
+            if let Some(h) = active.take() {
+                h.shutdown();
+            }
+        } else {
+            pipe_handle_bg.shutdown();
+        }
+    }
+
+    let rev = {
+        let mut snap = snap_arc.lock().await;
+        snap.state_rev = snap.state_rev.saturating_add(1);
+        snap.state = final_state;
+        snap.pid = None;
+        snap.message = Some(reason.clone());
+        snap.state_rev
+    };
+    {
+        let mut guard = guard_arc.lock().await;
+        if final_state == BridgeConnectionState::Disconnected {
+            guard.mark_disconnected();
+        } else {
+            guard.mark_failed();
+        }
+    }
+    emit_via_gate(
+        ui_gate_opt,
+        "bridge:status",
+        rev,
+        &BridgeStatusEvent {
+            state_rev: rev,
+            state: final_state,
+            pid: None,
+            message: Some(reason),
+        },
+    );
 }
 
 #[tauri::command]

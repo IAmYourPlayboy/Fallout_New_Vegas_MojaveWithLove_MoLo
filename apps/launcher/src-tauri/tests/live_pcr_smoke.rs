@@ -91,14 +91,15 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
         .expect("profile molo.config.json written");
     let config_path_str = config_path.to_string_lossy().into_owned();
 
-    let hs = SessionHandshakeFile {
-        session_id: session_id.clone(),
-        pipe_name: pipe_name.clone(),
-        edition: pcr.edition.as_str().to_string(),
-        expected_exe_path: pcr.exe_path.clone(),
-        expires_at_unix_ms: now_unix_ms().saturating_add(60_000),
-        config_path: Some(config_path_str.clone()),
-    };
+    let hs = SessionHandshakeFile::new_direct(
+        session_id.clone(),
+        pipe_name.clone(),
+        pcr.edition.as_str(),
+        pcr.exe_path.clone(),
+        now_unix_ms().saturating_add(60_000),
+        Some(config_path_str.clone()),
+        None,
+    );
     write_session_handshake(&data_dir, &hs).expect("handshake written");
 
     let (tx, mut rx) = mpsc::unbounded_channel();
