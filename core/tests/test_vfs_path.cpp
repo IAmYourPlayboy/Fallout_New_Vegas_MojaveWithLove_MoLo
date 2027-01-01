@@ -119,6 +119,17 @@ TEST_CASE("NormalizeAndFoldNtPath handles Cyrillic, 8.3 parent+new leaf, RootDir
     const auto tmp_base =
         std::filesystem::temp_directory_path() / L"molo_vfs_path_test_long_folder_name_12345";
     std::error_code ec;
+    // 5. IMPORTANT #8 regression: \Device\HarddiskVolumeN\... normalizes to \??\<drive>:\...
+    {
+        wchar_t dev_target[128]{};
+        if (::QueryDosDeviceW(L"C:", dev_target, 128) > 0 && dev_target[0] == L'\\') {
+            std::wstring dev_path = std::wstring(dev_target) + L"\\Users\\Test\\Fallout.ini";
+            UNICODE_STRING dev_u = MakeUnicodeString(dev_path);
+            REQUIRE(NormalizeAndFoldNtPath(nullptr, &dev_u, out, out_len));
+            REQUIRE(std::wstring_view(out, out_len) == L"\\??\\c:\\users\\test\\fallout.ini");
+        }
+    }
+
     std::filesystem::remove_all(tmp_base, ec);
     std::filesystem::create_directories(tmp_base, ec);
 
@@ -148,6 +159,17 @@ TEST_CASE("NormalizeAndFoldNtPath handles Cyrillic, 8.3 parent+new leaf, RootDir
         const std::wstring expanded(out, out_len);
         REQUIRE(expanded.find(L"molo_vfs_path_test_long_folder_name_12345\\brandnewplugin.esp") !=
                 std::wstring::npos);
+    }
+
+    // 5. IMPORTANT #8 regression: \Device\HarddiskVolumeN\... normalizes to \??\<drive>:\...
+    {
+        wchar_t dev_target[128]{};
+        if (::QueryDosDeviceW(L"C:", dev_target, 128) > 0 && dev_target[0] == L'\\') {
+            std::wstring dev_path = std::wstring(dev_target) + L"\\Users\\Test\\Fallout.ini";
+            UNICODE_STRING dev_u = MakeUnicodeString(dev_path);
+            REQUIRE(NormalizeAndFoldNtPath(nullptr, &dev_u, out, out_len));
+            REQUIRE(std::wstring_view(out, out_len) == L"\\??\\c:\\users\\test\\fallout.ini");
+        }
     }
 
     std::filesystem::remove_all(tmp_base, ec);

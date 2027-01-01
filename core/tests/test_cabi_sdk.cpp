@@ -168,9 +168,15 @@ public:
         sent.emplace_back(json);
         return true;
     }
+    bool SendPluginJson(std::string_view json) override {
+        plugin_sent.emplace_back(json);
+        sent.emplace_back(json);
+        return true;
+    }
     molo::IpcRouter& Router() override { return router; }
     molo::IpcRouter router;
     std::vector<std::string> sent;
+    std::vector<std::string> plugin_sent;
 };
 
 class TestAdapterScanner final : public molo::IPatternScanner {
@@ -418,6 +424,8 @@ TEST_CASE("C1: hello_molo_plugin ping->pong and 3x controlled 0xC0000005 AV trig
         }
     }
     REQUIRE(saw_pong);
+    // CRITICAL #1 regression: plugin IPC frames MUST route via SendPluginJson (OutPriority::Plugin), never Ctrl!
+    REQUIRE_FALSE(ctx.ipc.plugin_sent.empty());
 
     // 2. Trigger 3 controlled 0xC0000005 AVs inside hook_create_mid -> quarantined + valid .dmp!
     const std::string fault_msg =
@@ -427,6 +435,10 @@ TEST_CASE("C1: hello_molo_plugin ping->pong and 3x controlled 0xC0000005 AV trig
     }
 
     REQUIRE(adapter.IsQuarantined());
+    // IMPORTANT #4 regression: quarantined plugin MUST be rejected by ApiIpcSendMsg!
+    REQUIRE(adapter.HostApiForTest().ipc_send_msg(
+                adapter.HostApiForTest().host_ctx, molo::sdk::ToStrView("after_q"),
+                molo::sdk::ToStrView("{}")) == MOLO_ERR_PERMISSION_DENIED);
     // Host process MUST STILL have ZERO dbghelp.dll loaded!
     REQUIRE(::GetModuleHandleW(L"dbghelp.dll") == nullptr);
 

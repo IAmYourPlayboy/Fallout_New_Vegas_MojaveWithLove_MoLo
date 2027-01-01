@@ -53,7 +53,59 @@ bool StripTrailingSlashes(wchar_t* buf, size_t& len) noexcept {
     return len > 0;
 }
 
-// Canonicalizes `/` -> `\`, collapses duplicate `\`, resolves `.` and `..`, and ensures `\??\X:\...` prefix.
+// Cached drive-letter -> NT device prefix table (e.g. `\Device\HarddiskVolume3` -> `D:`),
+// populated once via QueryDosDeviceW so CanonicalizeNtDrivePath executes 0 syscalls on hot paths (IMPORTANT #8).
+struct DeviceVolumeMap {
+    struct Entry {
+        wchar_t drive_letter = L'\0';
+        wchar_t device_prefix[128]{};
+        size_t prefix_len = 0;
+    };
+    Entry entries[26]{};
+    size_t count = 0;
+};
+
+const DeviceVolumeMap& GetDeviceVolumeMap() noexcept {
+    static const DeviceVolumeMap map = []() {
+        DeviceVolumeMap m{};
+        wchar_t drive[3] = {L'A', L':', L'\0'};
+        for (wchar_t ch = L'A'; ch <= L'Z'; ++ch) {
+            drive[0] = ch;
+            wchar_t target[128]{};
+            const DWORD len = ::QueryDosDeviceW(drive, target, 128);
+            if (len > 0 && target[0] == L'\\') {
+                const size_t tlen = std::wcslen(target);
+                if (tlen > 0 && tlen < 128 && m.count < 26) {
+                    m.entries[m.count].drive_letter = ch;
+                    std::memcpy(m.entries[m.count].device_prefix, target, (tlen + 1) * sizeof(wchar_t));
+                    m.entries[m.count].prefix_len = tlen;
+                    m.count += 1;
+                }
+            }
+        }
+        return m;
+    }();
+    return map;
+}
+
+bool EqualsAsciiNoCasePrefix(const wchar_t* s, size_t s_len, const wchar_t* prefix, size_t p_len) noexcept {
+    if (s_len < p_len) {
+        return false;
+    }
+    for (size_t i = 0; i < p_len; ++i) {
+        wchar_t a = s[i];
+        wchar_t b = prefix[i];
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return s_len == p_len || s[p_len] == L'\\';
+}
+
+// Canonicalizes `/` -> `\`, collapses duplicate `\`, resolves `.` and `..`, translates
+// `\Device\HarddiskVolumeN\...`, and ensures `\??\X:\...` prefix.
 bool CanonicalizeNtDrivePath(
     const wchar_t* in_buf,
     size_t in_len,
@@ -68,19 +120,40 @@ bool CanonicalizeNtDrivePath(
     for (size_t i = 0; i < in_len; ++i) {
         norm[i] = (in_buf[i] == L'/') ? L'\\' : in_buf[i];
     }
-    size_t start = 0;
-    if (in_len >= 4 && norm[0] == L'\\' && norm[1] == L'\\' && norm[2] == L'?' && norm[3] == L'\\') {
-        start = 4;
-    } else if (in_len >= 4 && norm[0] == L'\\' && norm[1] == L'?' && norm[2] == L'?' && norm[3] == L'\\') {
-        start = 4;
-    }
 
-    // Require drive letter `X:` after prefix
-    const size_t rem = in_len - start;
-    if (rem < 2 || !((norm[start] >= L'A' && norm[start] <= L'Z') ||
-                     (norm[start] >= L'a' && norm[start] <= L'z')) ||
-        norm[start + 1] != L':') {
-        return false;
+    wchar_t drive_letter = L'\0';
+    size_t tail_start = 0;
+
+    if (in_len >= 8 && EqualsAsciiNoCasePrefix(norm, in_len, L"\\Device", 7)) {
+        const auto& vmap = GetDeviceVolumeMap();
+        for (size_t k = 0; k < vmap.count; ++k) {
+            const auto& e = vmap.entries[k];
+            if (EqualsAsciiNoCasePrefix(norm, in_len, e.device_prefix, e.prefix_len)) {
+                drive_letter = e.drive_letter;
+                tail_start = e.prefix_len;
+                break;
+            }
+        }
+        if (drive_letter == L'\0') {
+            return false;
+        }
+    } else {
+        size_t start = 0;
+        if (in_len >= 4 && norm[0] == L'\\' && norm[1] == L'\\' && norm[2] == L'?' && norm[3] == L'\\') {
+            start = 4;
+        } else if (in_len >= 4 && norm[0] == L'\\' && norm[1] == L'?' && norm[2] == L'?' && norm[3] == L'\\') {
+            start = 4;
+        }
+
+        // Require drive letter `X:` after prefix
+        const size_t rem = in_len - start;
+        if (rem < 2 || !((norm[start] >= L'A' && norm[start] <= L'Z') ||
+                         (norm[start] >= L'a' && norm[start] <= L'z')) ||
+            norm[start + 1] != L':') {
+            return false;
+        }
+        drive_letter = norm[start];
+        tail_start = start + 2;
     }
 
     // Build `\??\X:` prefix
@@ -88,7 +161,7 @@ bool CanonicalizeNtDrivePath(
     out_buf[1] = L'?';
     out_buf[2] = L'?';
     out_buf[3] = L'\\';
-    out_buf[4] = norm[start];
+    out_buf[4] = drive_letter;
     out_buf[5] = L':';
     size_t pos = 6;
 
@@ -96,7 +169,7 @@ bool CanonicalizeNtDrivePath(
     size_t seg_starts[128]{};
     size_t seg_count = 0;
 
-    size_t i = start + 2;
+    size_t i = tail_start;
     while (i < in_len) {
         while (i < in_len && norm[i] == L'\\') {
             ++i;

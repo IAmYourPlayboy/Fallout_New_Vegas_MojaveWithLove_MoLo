@@ -512,35 +512,63 @@ int RunSteamAttach(
                 HANDLE wr = nullptr;
                 if (::CreatePipe(&rd, &wr, &pipe_sa, 0)) {
                     ::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-                    STARTUPINFOW wsi{};
-                    wsi.cb = sizeof(wsi);
-                    wsi.dwFlags = STARTF_USESTDHANDLES;
-                    wsi.hStdOutput = wr;
-                    wsi.hStdError = wr;
+                    // IMPORTANT #7 fix: use STARTUPINFOEXW + PROC_THREAD_ATTRIBUTE_HANDLE_LIST (0 leaked handles!)
+                    SIZE_T attr_size = 0;
+                    ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+                    std::vector<uint8_t> attr_buf(attr_size);
+                    auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+                    HANDLE allow_handles[1] = {wr};
+                    bool list_ok =
+                        ::InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) != FALSE &&
+                        ::UpdateProcThreadAttribute(
+                            attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, allow_handles,
+                            sizeof(allow_handles), nullptr, nullptr) != FALSE;
+
+                    STARTUPINFOEXW wsi{};
+                    wsi.StartupInfo.cb = sizeof(wsi);
+                    wsi.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                    wsi.StartupInfo.hStdOutput = wr;
+                    wsi.StartupInfo.hStdError = wr;
+                    wsi.lpAttributeList = list_ok ? attr_list : nullptr;
                     PROCESS_INFORMATION wpi{};
+                    const DWORD flags =
+                        CREATE_NO_WINDOW | (list_ok ? EXTENDED_STARTUPINFO_PRESENT : 0U);
                     const BOOL spawned = ::CreateProcessW(
-                        self_exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                        nullptr, nullptr, &wsi, &wpi);
+                        self_exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags,
+                        nullptr, nullptr, &wsi.StartupInfo, &wpi);
+                    if (list_ok) {
+                        ::DeleteProcThreadAttributeList(attr_list);
+                    }
                     ::CloseHandle(wr);
                     if (spawned) {
-                        char rbuf[512]{};
+                        // Read complete readiness JSON line until '\n' and verify {"ok":true}
+                        std::string ready_line;
+                        char ch = 0;
                         DWORD got = 0;
-                        ::ReadFile(rd, rbuf, sizeof(rbuf) - 1, &got, nullptr);
+                        while (ready_line.size() < 512 &&
+                               ::ReadFile(rd, &ch, 1, &got, nullptr) != FALSE && got == 1) {
+                            if (ch == '\n') {
+                                break;
+                            }
+                            ready_line.push_back(ch);
+                        }
                         ::CloseHandle(rd);
                         ::CloseHandle(wpi.hThread);
                         ::CloseHandle(wpi.hProcess);
 
-                        const std::wstring wshm = Utf8ToWide(parsed.value->crash_shm_name);
-                        UniqueHandle h_shm(
-                            ::OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wshm.c_str()));
-                        if (h_shm) {
-                            auto* view = static_cast<molo::Phase1State*>(::MapViewOfFile(
-                                h_shm.Get(), FILE_MAP_ALL_ACCESS, 0, 0, molo::kSharedMemBytes));
-                            if (view != nullptr) {
-                                view->struct_size = sizeof(molo::Phase1State);
-                                view->expected_pid = pid;
-                                view->watcher_pid = wpi.dwProcessId;
-                                ::UnmapViewOfFile(view);
+                        if (ready_line.find("\"ok\":true") != std::string::npos) {
+                            const std::wstring wshm = Utf8ToWide(parsed.value->crash_shm_name);
+                            UniqueHandle h_shm(
+                                ::OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wshm.c_str()));
+                            if (h_shm) {
+                                auto* view = static_cast<molo::Phase1State*>(::MapViewOfFile(
+                                    h_shm.Get(), FILE_MAP_ALL_ACCESS, 0, 0, molo::kSharedMemBytes));
+                                if (view != nullptr) {
+                                    view->struct_size = sizeof(molo::Phase1State);
+                                    view->expected_pid = pid;
+                                    view->watcher_pid = wpi.dwProcessId;
+                                    ::UnmapViewOfFile(view);
+                                }
                             }
                         }
                     } else {

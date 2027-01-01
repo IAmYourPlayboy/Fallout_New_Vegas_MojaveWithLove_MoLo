@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::Mutex;
 
 use crate::bridges::activity_source::IpcBridgeActivitySource;
+use crate::bridges::save_atlas::SaveAtlasService;
 use crate::config::{default_data_dir, load_config};
 use crate::discovery::GameInstallation;
 use crate::fos::{default_saves_dir, FosActivitySource};
@@ -24,6 +25,7 @@ pub struct AppState {
     pub edition_wire: Arc<AtomicU8>,
     pub fos_source: Arc<FosActivitySource>,
     pub bridge_activity: Arc<IpcBridgeActivitySource<FosActivitySource>>,
+    pub save_atlas: Arc<SaveAtlasService>,
     pub exit_state: Arc<AtomicU8>,
     pub pow_cancel: Arc<AtomicBool>,
     pub guard: Arc<Mutex<LaunchGuard>>,
@@ -52,6 +54,7 @@ impl AppState {
             Arc::clone(&fos_source),
             Arc::clone(&edition_wire),
         ));
+        let save_atlas = Arc::new(SaveAtlasService::new(data_dir.clone()));
         Self {
             data_dir,
             config_mu: StdMutex::new(()),
@@ -59,6 +62,7 @@ impl AppState {
             edition_wire,
             fos_source,
             bridge_activity,
+            save_atlas,
             exit_state: Arc::new(AtomicU8::new(EXIT_RUNNING)),
             pow_cancel: Arc::new(AtomicBool::new(false)),
             guard: Arc::new(Mutex::new(LaunchGuard::new())),

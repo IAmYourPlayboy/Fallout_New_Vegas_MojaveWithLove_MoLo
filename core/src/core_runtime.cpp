@@ -1076,6 +1076,8 @@ void CoreRuntime::Run() {
     }
     ipc_client.BeginGracefulShutdown(200, bye_json);
     ipc_client.Disconnect();
+    // CRITICAL #2 fix: clear global CrashMailbox binding BEFORE local UniqueHandles go out of scope!
+    SetGlobalCrashMailbox(CrashMailboxBinding{});
 }
 
 }  // namespace molo

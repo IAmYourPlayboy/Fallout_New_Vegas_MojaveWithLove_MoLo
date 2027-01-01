@@ -110,6 +110,13 @@ Result<std::vector<uint8_t>> EncodeFrame(std::string_view json_utf8) {
     if (json_utf8.size() > kMaxFrameBytes) {
         return Result<std::vector<uint8_t>>::Failure("IPC frame exceeds 1 MiB limit");
     }
+    // Enforce canonical v2 256 KiB cap when encoding IPC v2 frames (v1 compat keeps 1 MiB)
+    if (json_utf8.size() > kMaxV2FrameBytes) {
+        const auto parsed = SafeParseJson(json_utf8);
+        if (parsed.has_value() && parsed->is_object() && parsed->value("v", 1) == 2) {
+            return Result<std::vector<uint8_t>>::Failure("IPC v2 frame exceeds 256 KiB limit");
+        }
+    }
 
     const uint32_t len = static_cast<uint32_t>(json_utf8.size());
     std::vector<uint8_t> out(4u + len);

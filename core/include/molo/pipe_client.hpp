@@ -46,6 +46,7 @@ public:
         std::string_view shutdown_frame_json = {});
 
     bool SendJson(std::string_view json_utf8) override;
+    bool SendPluginJson(std::string_view json_utf8) override;
     bool SendJsonWithPriority(OutPriority priority, std::string_view json_utf8);
     bool IsConnected() const noexcept override;
     IpcRouter& Router() override;
@@ -53,6 +54,7 @@ public:
 private:
     void EnsureWriterStartedLocked();
     void ReadLoop();
+    void WorkerLoop();
     void WriteLoop();
     bool ReadExact(uint8_t* dest, size_t count);
     bool WriteExact(const uint8_t* data, size_t count, DWORD timeout_ms);
@@ -79,7 +81,11 @@ private:
     std::chrono::steady_clock::time_point shutdown_deadline_{};
 
     IpcRouter router_;
+    std::mutex worker_mu_;
+    std::condition_variable worker_cv_;
+    std::atomic<bool> worker_stop_{false};
     std::thread reader_thread_;
+    std::thread worker_thread_;
     std::thread writer_thread_;
 };
 

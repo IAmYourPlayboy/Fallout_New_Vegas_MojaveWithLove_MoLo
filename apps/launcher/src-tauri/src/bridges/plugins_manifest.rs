@@ -539,7 +539,21 @@ pub fn resolve_launch_plugins(
         if !manifest_path.is_file() {
             continue;
         }
-        let manifest = load_plugin_manifest_file(&manifest_path)?;
+        let folder_id = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        // IMPORTANT #10 fix: broken manifest for a disabled plugin MUST NOT block launching the game!
+        let manifest = match load_plugin_manifest_file(&manifest_path) {
+            Ok(m) => m,
+            Err(err) => {
+                if enabled_modules.get(&folder_id).copied().unwrap_or(false) {
+                    return Err(err);
+                }
+                continue;
+            }
+        };
         // Plugins are enabled only when explicitly enabled (or not disabled) — native-x86 defaults to opt-in unless trusted & enabled
         let enabled = enabled_modules
             .get(&manifest.id)
@@ -768,5 +782,13 @@ capabilities = ["log", "ipc"]
             .join("plugin-data")
             .join("sample_native")
             .is_dir());
+
+        // IMPORTANT #10 regression: broken disabled plugin folder MUST NOT block launch!
+        let broken_dir = data_dir.join("plugins").join("broken_disabled_mod");
+        fs::create_dir_all(&broken_dir).expect("mkdir broken");
+        fs::write(broken_dir.join("molo-plugin.toml"), "id = \"BAD_ID\"\n").expect("write broken");
+        let resolved2 = resolve_launch_plugins(data_dir, "prof1", &enabled, "SteamPCR", true)
+            .expect("skip broken disabled");
+        assert_eq!(resolved2.native_plugins.len(), 1);
     }
 }

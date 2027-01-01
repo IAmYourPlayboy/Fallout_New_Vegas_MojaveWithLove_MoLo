@@ -198,7 +198,22 @@ bool WaitForCrashDumpCompletion(
             remaining_ms = static_cast<uint32_t>(max_wait_ms - elapsed);
         }
     }
-    return binding->mailbox->done_seq.load(std::memory_order_acquire) >= expected_seq;
+    const bool done = binding->mailbox->done_seq.load(std::memory_order_acquire) >= expected_seq;
+    if (!done) {
+        // CRITICAL #2 fix: unwedge CrashMailbox on dead watcher or 3s timeout so future crashes can still claim it
+        if (binding->mailbox->seq.load(std::memory_order_acquire) == expected_seq) {
+            uint32_t expected_pending = static_cast<uint32_t>(CrashState::Pending);
+            if (!binding->mailbox->state.compare_exchange_strong(
+                    expected_pending, static_cast<uint32_t>(CrashState::Idle),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                uint32_t expected_dumping = static_cast<uint32_t>(CrashState::Dumping);
+                (void)binding->mailbox->state.compare_exchange_strong(
+                    expected_dumping, static_cast<uint32_t>(CrashState::Idle),
+                    std::memory_order_acq_rel, std::memory_order_acquire);
+            }
+        }
+    }
+    return done;
 }
 
 bool SanitizeDumpModuleId(std::string_view raw) noexcept {

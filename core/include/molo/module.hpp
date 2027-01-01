@@ -52,6 +52,7 @@ class IIpcClient {
 public:
     virtual ~IIpcClient() = default;
     virtual bool SendJson(std::string_view json_utf8) = 0;
+    virtual bool SendPluginJson(std::string_view json_utf8) { return SendJson(json_utf8); }
     virtual bool IsConnected() const noexcept = 0;
     virtual IpcRouter& Router() = 0;
 };

@@ -160,9 +160,11 @@ TEST_CASE("D2: hook_create_mid preserves LastError before & after, masks eflags 
                 },
                 &fault_attempts, &hf) == MOLO_ERR_OK);
 
-    // 3 calls fault -> all 3 survive with clean return value, 3rd triggers quarantine!
+    // 3 calls fault -> all 3 survive with clean return value, 3rd triggers quarantine AND preserves LastError (C-4)!
     for (int i = 0; i < 3; ++i) {
+        ::SetLastError(0xCAFE);
         REQUIRE(TargetD2Fault(5, 7) == 12);
+        REQUIRE(::GetLastError() == 0xCAFE);
     }
     REQUIRE(bad_owner.quarantined.load());
     REQUIRE(quarantine_notifs == 1);
@@ -379,6 +381,24 @@ TEST_CASE("D4: Permanent W^X PAGE_EXECUTE_READ slab, 64-hook quota, priority cha
     REQUIRE(slab.DestroyHook(&iowner, hi) == MOLO_ERR_OK);
     REQUIRE(TargetD4InlineUnsafe(5) == 15);  // Passthrough straight to orig!
     REQUIRE(g_inline_detour_hits.load() == 1);
+
+    // 5. IMPORTANT #3 regression: 70 churned mid-hooks on the same VA MUST prune destroyed slots so #70 fires!
+    std::atomic<int> churn_hits{0};
+    for (int c = 0; c < 70; ++c) {
+        HookOwnerState tmp_owner{};
+        tmp_owner.plugin_id = "churn_mod";
+        tmp_owner.priority = 50;
+        uint64_t ch = 0;
+        REQUIRE(slab.CreateMidHook(
+                    &tmp_owner, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&TargetD4Chain)),
+                    [](MoLoCpuContextX86*, void* ud) {
+                        static_cast<std::atomic<int>*>(ud)->fetch_add(1, std::memory_order_relaxed);
+                    },
+                    &churn_hits, &ch) == MOLO_ERR_OK);
+        (void)TargetD4Chain(1);
+        REQUIRE(slab.DestroyHook(&tmp_owner, ch) == MOLO_ERR_OK);
+    }
+    REQUIRE(churn_hits.load() == 70);
 }
 
 TEST_CASE("D6: TickBudgetWatchdog throttles to 10Hz after 60 frames >2ms and detects >500ms hangs",

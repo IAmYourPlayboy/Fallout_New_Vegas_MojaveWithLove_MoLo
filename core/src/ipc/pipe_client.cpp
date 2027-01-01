@@ -73,6 +73,10 @@ bool NamedPipeClient::Connect(std::string_view pipe_name_utf8, uint32_t timeout_
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 EnsureWriterStartedLocked();
             }
+            worker_stop_.store(false, std::memory_order_release);
+            if (!worker_thread_.joinable()) {
+                worker_thread_ = std::thread(&NamedPipeClient::WorkerLoop, this);
+            }
             reader_thread_ = std::thread(&NamedPipeClient::ReadLoop, this);
             return true;
         }
@@ -113,6 +117,7 @@ void NamedPipeClient::BeginGracefulShutdown(
 void NamedPipeClient::Disconnect() {
     connected_.store(false, std::memory_order_release);
     writer_stop_.store(true, std::memory_order_release);
+    worker_stop_.store(true, std::memory_order_release);
     if (stop_event_.Valid()) {
         ::SetEvent(stop_event_.Get());
     }
@@ -120,8 +125,12 @@ void NamedPipeClient::Disconnect() {
         ::CancelIoEx(pipe_.Get(), nullptr);
     }
     queue_cv_.notify_all();
+    worker_cv_.notify_all();
     if (reader_thread_.joinable()) {
         reader_thread_.join();
+    }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
     }
     if (writer_thread_.joinable()) {
         writer_thread_.join();
@@ -139,6 +148,10 @@ IpcRouter& NamedPipeClient::Router() {
 
 bool NamedPipeClient::SendJson(std::string_view json_utf8) {
     return SendJsonWithPriority(OutPriority::Ctrl, json_utf8);
+}
+
+bool NamedPipeClient::SendPluginJson(std::string_view json_utf8) {
+    return SendJsonWithPriority(OutPriority::Plugin, json_utf8);
 }
 
 bool NamedPipeClient::SendJsonWithPriority(OutPriority priority, std::string_view json_utf8) {
@@ -393,6 +406,25 @@ bool NamedPipeClient::ReadExact(uint8_t* dest, size_t count) {
     return true;
 }
 
+void NamedPipeClient::WorkerLoop() {
+    ULONG stack_guarantee = 16384;
+    ::SetThreadStackGuarantee(&stack_guarantee);
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(worker_mu_);
+            worker_cv_.wait(lock, [this]() {
+                return worker_stop_.load(std::memory_order_acquire) ||
+                       router_.WorkerQueueSize() > 0;
+            });
+        }
+        (void)router_.DrainWorkerQueue();
+        if (worker_stop_.load(std::memory_order_acquire) && router_.WorkerQueueSize() == 0) {
+            break;
+        }
+    }
+}
+
 void NamedPipeClient::ReadLoop() {
     ULONG stack_guarantee = 16384;
     ::SetThreadStackGuarantee(&stack_guarantee);
@@ -410,7 +442,27 @@ void NamedPipeClient::ReadLoop() {
         if (!ReadExact(reinterpret_cast<uint8_t*>(body.data()), body.size())) {
             break;
         }
-        router_.DispatchIncoming(body);
+
+        // IMPORTANT #2 fix: enforce strict v2 frame validation (256 KiB / 64 KiB plugin.msg / non-null plugin_id)
+        const auto parsed = SafeParseJson(body);
+        if (!parsed.has_value() || !parsed->is_object()) {
+            continue;
+        }
+        const int ver = parsed->value("v", 1);
+        if (ver == 2) {
+            auto v2_ok = ValidateV2Frame(body);
+            if (!v2_ok.Ok()) {
+                continue;
+            }
+        }
+        // Offload plugin.msg onto dedicated WorkerLoop so slow plugin handlers NEVER stall ReadLoop/Ping!
+        if (parsed->value("type", "") == "plugin.msg") {
+            if (router_.EnqueueWorker(std::move(body))) {
+                worker_cv_.notify_one();
+            }
+        } else {
+            router_.DispatchIncoming(body);
+        }
     }
     connected_.store(false, std::memory_order_release);
 }

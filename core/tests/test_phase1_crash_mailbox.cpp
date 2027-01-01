@@ -163,6 +163,10 @@ TEST_CASE("Dead dump-watcher breaks CrashMailbox wait immediately without waitin
 
     REQUIRE_FALSE(completed);
     REQUIRE(elapsed_ms < 200);
+    // C-2 regression: failed wait must unwind Pending/Dumping back to Idle so future crashes aren't wedged
+    REQUIRE(mb.state.load(std::memory_order_acquire) ==
+            static_cast<uint32_t>(molo::CrashState::Idle));
+    REQUIRE(molo::TryClaimCrashMailbox(&mb));
 
     ::CloseHandle(h_req);
     ::CloseHandle(h_done);

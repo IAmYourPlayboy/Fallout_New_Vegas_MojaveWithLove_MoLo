@@ -118,14 +118,29 @@ export function SaveAtlasView() {
                   }}
                 >
                   <div className="panel-header">
-                    <div>
-                      <div style={{ fontWeight: 600 }}>
-                        #{node.save_number} · {node.player_name} (ур.{" "}
-                        {node.player_level}) — {node.location}
-                      </div>
-                      <div className="muted mono">
-                        {node.filename} · {node.playtime}
-                        {node.has_nvse_cosave ? " · + .nvse" : ""}
+                    <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                      {node.thumb_data_url ? (
+                        <img
+                          src={node.thumb_data_url}
+                          alt={`${node.player_name} — ${node.location}`}
+                          width={96}
+                          height={54}
+                          style={{
+                            borderRadius: 4,
+                            objectFit: "cover",
+                            border: "1px solid var(--border)",
+                          }}
+                        />
+                      ) : null}
+                      <div>
+                        <div style={{ fontWeight: 600 }}>
+                          #{node.save_number} · {node.player_name} (ур.{" "}
+                          {node.player_level}) — {node.location}
+                        </div>
+                        <div className="muted mono">
+                          {node.filename} · {node.playtime}
+                          {node.has_nvse_cosave ? " · + .nvse" : ""}
+                        </div>
                       </div>
                     </div>
                     <div className="btn-row">

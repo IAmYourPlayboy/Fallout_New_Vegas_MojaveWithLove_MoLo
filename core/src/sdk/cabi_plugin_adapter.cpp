@@ -1,6 +1,7 @@
 #include "molo/cabi_plugin_adapter.hpp"
 
 #include <bcrypt.h>
+#include <malloc.h>
 
 #include <algorithm>
 #include <cctype>
@@ -135,6 +136,9 @@ bool SehCallQueryPod(
         *out_res = fn(host, out_info);
         return true;
     } __except (AdapterSehFilterPod(GetExceptionInformation(), module_id, &code, &seq, &claimed)) {
+        if (code == EXCEPTION_STACK_OVERFLOW && ::_resetstkoflw() == 0) {
+            ::TerminateProcess(::GetCurrentProcess(), code);
+        }
         if (claimed) {
             const CrashMailboxBinding* binding = GetGlobalCrashMailbox();
             if (binding != nullptr && binding->req_event != nullptr) {
@@ -161,6 +165,9 @@ bool SehCallInitPod(
         *out_rc = fn(api, host);
         return true;
     } __except (AdapterSehFilterPod(GetExceptionInformation(), module_id, &code, &seq, &claimed)) {
+        if (code == EXCEPTION_STACK_OVERFLOW && ::_resetstkoflw() == 0) {
+            ::TerminateProcess(::GetCurrentProcess(), code);
+        }
         if (claimed) {
             const CrashMailboxBinding* binding = GetGlobalCrashMailbox();
             if (binding != nullptr && binding->req_event != nullptr) {
@@ -184,6 +191,9 @@ bool SehCallShutdownPod(
         fn();
         return true;
     } __except (AdapterSehFilterPod(GetExceptionInformation(), module_id, &code, &seq, &claimed)) {
+        if (code == EXCEPTION_STACK_OVERFLOW && ::_resetstkoflw() == 0) {
+            ::TerminateProcess(::GetCurrentProcess(), code);
+        }
         if (claimed) {
             const CrashMailboxBinding* binding = GetGlobalCrashMailbox();
             if (binding != nullptr && binding->req_event != nullptr) {
@@ -210,6 +220,9 @@ bool SehCallIpcMsgPod(
         fn(sub_type, json_payload, user_data);
         return true;
     } __except (AdapterSehFilterPod(GetExceptionInformation(), module_id, &code, &seq, &claimed)) {
+        if (code == EXCEPTION_STACK_OVERFLOW && ::_resetstkoflw() == 0) {
+            ::TerminateProcess(::GetCurrentProcess(), code);
+        }
         if (claimed) {
             const CrashMailboxBinding* binding = GetGlobalCrashMailbox();
             if (binding != nullptr && binding->req_event != nullptr) {
@@ -589,6 +602,9 @@ int32_t __cdecl CAbiPluginAdapter::ApiIpcSendMsg(
     if (self == nullptr || self->ctx_ == nullptr || sub_type.data == nullptr || sub_type.len == 0) {
         return MOLO_ERR_INVALID_ARG;
     }
+    if (self->hook_owner_.quarantined.load(std::memory_order_acquire)) {
+        return MOLO_ERR_PERMISSION_DENIED;
+    }
     if (json_payload.len > ipc::kMaxPluginFrameBytes) {
         return MOLO_ERR_BUFFER_TOO_SMALL;
     }
@@ -625,7 +641,8 @@ int32_t __cdecl CAbiPluginAdapter::ApiIpcSendMsg(
     if (dumped.size() > ipc::kMaxPluginFrameBytes) {
         return MOLO_ERR_BUFFER_TOO_SMALL;
     }
-    self->ctx_->Ipc().SendJson(dumped);
+    // CRITICAL #1 fix: route plugin traffic strictly to OutPriority::Plugin (never Ctrl!)
+    self->ctx_->Ipc().SendPluginJson(dumped);
     return MOLO_ERR_OK;
 }
 
@@ -681,6 +698,8 @@ int32_t __cdecl CAbiPluginAdapter::ApiIpcRegisterHandler(
                     const bool first = !self->hook_owner_.quarantined.exchange(
                         true, std::memory_order_acq_rel);
                     self->hook_slab_.QuarantineOwnerNonBlocking(&self->hook_owner_);
+                    xnvse::XnvseBridgeState::Global().Ticks().QuarantineOwnerNonBlocking(
+                        &self->hook_owner_);
                     if (first) {
                         self->faulted_ = true;
                         self->EmitCoreFault("quarantined", seh_code, "ipc_handler_3_faults_quarantined");

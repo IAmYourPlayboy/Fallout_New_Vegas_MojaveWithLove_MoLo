@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use tauri::State;
 
 use crate::bridges::plugins_manifest::{
     discover_sdk_plugins, trust_plugin_sha256, DiscoveredSdkPlugin,
 };
-use crate::bridges::save_atlas::{RestoredSaveResult, SaveAtlasService, SaveAtlasSnapshot};
+use crate::bridges::save_atlas::{RestoredSaveResult, SaveAtlasSnapshot};
 use crate::config::load_config;
 use crate::fos::{codepage_from_pref, default_saves_dir};
 use crate::profiles::{self, MoLoProfile};
@@ -64,14 +66,11 @@ pub async fn get_save_atlas(state: State<'_, AppState>) -> Result<SaveAtlasSnaps
             .and_then(|c| c.social.fos_encoding)
     };
     let cp = codepage_from_pref(encoding_pref.as_deref());
-    let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let svc = SaveAtlasService::new(data_dir);
-        svc.ingest_directory(&saves_dir, cp, None)
-    })
-    .await
-    .map_err(|e| format!("Ошибка потока SaveAtlas: {e}"))?
-    .map_err(|e| e.to_string())
+    let svc = Arc::clone(&state.save_atlas);
+    tokio::task::spawn_blocking(move || svc.ingest_directory(&saves_dir, cp, None))
+        .await
+        .map_err(|e| format!("Ошибка потока SaveAtlas: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -82,8 +81,9 @@ pub async fn tag_save_branch(
 ) -> Result<SaveAtlasSnapshot, String> {
     let saves_dir = default_saves_dir()
         .ok_or_else(|| "Не удалось определить каталог сохранений FalloutNV\\Saves".to_string())?;
-    let svc = SaveAtlasService::new(state.data_dir.clone());
-    svc.tag_branch(&saves_dir, &node_id, tag)
+    state
+        .save_atlas
+        .tag_branch(&saves_dir, &node_id, tag)
         .map_err(|e| e.to_string())
 }
 
@@ -95,7 +95,8 @@ pub async fn restore_save_branch(
 ) -> Result<RestoredSaveResult, String> {
     let saves_dir = default_saves_dir()
         .ok_or_else(|| "Не удалось определить каталог сохранений FalloutNV\\Saves".to_string())?;
-    let svc = SaveAtlasService::new(state.data_dir.clone());
-    svc.restore_branch(&node_id, &target_stem, &saves_dir)
+    state
+        .save_atlas
+        .restore_branch(&node_id, &target_stem, &saves_dir)
         .map_err(|e| e.to_string())
 }

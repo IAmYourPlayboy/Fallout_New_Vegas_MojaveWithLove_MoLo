@@ -49,6 +49,7 @@ pub fn run() {
             let initial_social = load_config(&st.data_dir)
                 .map(|c| c.social)
                 .unwrap_or_default();
+            let fos_encoding_pref = initial_social.fos_encoding.clone();
             let activity_arc = Arc::clone(&st.bridge_activity);
             let net_cfg = NetActorConfig::production(
                 st.data_dir.clone(),
@@ -63,6 +64,16 @@ pub fn run() {
             let ui_gate = spawn_ui_gate(app.handle().clone(), Arc::clone(&st.in_game), net_rx);
             let _ = st.ui_gate.set(ui_gate);
             let _ = st.net.set(net_handle.clone());
+
+            // Debounced ReadDirectoryChangesW watcher for molo_save_atlas (ignores *.tmp & self-restored names)
+            if let Some(saves_dir) = fos::default_saves_dir() {
+                let cp = fos::codepage_from_pref(fos_encoding_pref.as_deref());
+                bridges::save_atlas::spawn_saves_directory_watcher(
+                    Arc::clone(&st.save_atlas),
+                    saves_dir,
+                    cp,
+                );
+            }
 
             // Lazy 20s FOS refresh poller (strictly no-op when !in_game; reads <= 4KB via spawn_blocking)
             let fos_bg = Arc::clone(&st.fos_source);

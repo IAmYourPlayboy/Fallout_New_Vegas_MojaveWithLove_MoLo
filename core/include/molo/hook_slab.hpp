@@ -81,10 +81,31 @@ public:
     /// Non-blocking quarantine safe from inside __except (sets active=0 on all owner slots).
     void QuarantineOwnerNonBlocking(HookOwnerState* owner) noexcept;
 
+    struct QuarantineEvent {
+        std::string plugin_id;
+        uint32_t seh_code = 0;
+        std::string detail;
+    };
+
+    /// Drains lock-free POD quarantine events recorded from faulting mid-hook threads.
+    std::vector<QuarantineEvent> DrainPendingQuarantineEvents();
+
     struct MidChain;
     static void DispatchMidChain(MidChain* chain, void* safetyhook_ctx) noexcept;
 
 private:
+    struct PodQuarantineSlot {
+        std::atomic<uint32_t> ready{0};
+        uint32_t seh_code = 0;
+        char plugin_id[33]{};
+        char detail[64]{};
+    };
+    static constexpr size_t kQuarantineRingSize = 32;
+    static void PushQuarantineEventLockFree(
+        const char* plugin_id,
+        uint32_t seh_code,
+        const char* detail) noexcept;
+
     int32_t LeaseSlotLocked(HookOwnerState* owner, size_t& out_index);
 
     mutable std::mutex mutex_;

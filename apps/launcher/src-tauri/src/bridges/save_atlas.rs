@@ -39,6 +39,8 @@ pub struct SaveAtlasNode {
     pub edge_kind: SaveEdgeKind,
     pub branch_tag: Option<String>,
     pub thumb_path: Option<String>,
+    #[serde(default)]
+    pub thumb_data_url: Option<String>,
     pub backup_size_bytes: u64,
 }
 
@@ -100,6 +102,63 @@ fn read_shared_bytes(path: &Path) -> Result<Vec<u8>, MoLoError> {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Validates that `node_id` is strictly a 64-char lowercase hex SHA-256 (CRITICAL #3 path traversal guard).
+pub fn validate_sha256_node_id(node_id: &str) -> Result<(), MoLoError> {
+    if node_id.len() != 64
+        || !node_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(MoLoError::Validation(format!(
+            "Некорректный идентификатор сохранения '{node_id}' (ожидается 64-символьный hex SHA-256)."
+        )));
+    }
+    Ok(())
+}
+
+fn encode_base64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn load_thumb_data_url(thumb_path: &Path) -> Option<String> {
+    let bytes = fs::read(thumb_path).ok()?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    Some(format!(
+        "data:image/png;base64,{}",
+        encode_base64_std(&bytes)
+    ))
 }
 
 fn nvse_cosave_for_fos(fos_path: &Path) -> PathBuf {
@@ -377,9 +436,9 @@ impl SaveAtlasService {
                     }
                 }
 
-                let thumb_path = extract_fos_preview_png(&path, &thumb_dir, codepage)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string());
+                let thumb_file = extract_fos_preview_png(&path, &thumb_dir, codepage).ok();
+                let thumb_data_url = thumb_file.as_deref().and_then(load_thumb_data_url);
+                let thumb_path = thumb_file.map(|p| p.to_string_lossy().to_string());
 
                 let modified_unix_ms = meta
                     .modified()
@@ -411,6 +470,7 @@ impl SaveAtlasService {
                         edge_kind: SaveEdgeKind::Unlinked,
                         branch_tag: existing_tag,
                         thumb_path,
+                        thumb_data_url,
                         backup_size_bytes: backup_size,
                     },
                 );
@@ -429,6 +489,7 @@ impl SaveAtlasService {
         node_id: &str,
         tag: Option<String>,
     ) -> Result<SaveAtlasSnapshot, MoLoError> {
+        validate_sha256_node_id(node_id)?;
         let _guard = self
             .write_mu
             .lock()
@@ -473,6 +534,7 @@ impl SaveAtlasService {
         target_stem: &str,
         saves_dir: &Path,
     ) -> Result<RestoredSaveResult, MoLoError> {
+        validate_sha256_node_id(node_id)?;
         let _guard = self
             .write_mu
             .lock()
@@ -554,6 +616,115 @@ impl SaveAtlasService {
             suppressed_names: suppressed,
         })
     }
+}
+
+/// Spawns a debounced Windows `ReadDirectoryChangesW` watcher on `saves_dir` (IMPORTANT #5),
+/// ignoring `*.tmp`, `*.bak`, and self-restored filenames in `suppression_set`.
+#[cfg(windows)]
+pub fn spawn_saves_directory_watcher(
+    service: std::sync::Arc<SaveAtlasService>,
+    saves_dir: PathBuf,
+    codepage: u32,
+) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_INFORMATION,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    std::thread::spawn(move || {
+        if !saves_dir.is_dir() {
+            return;
+        }
+        let wide_dir: Vec<u16> = saves_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dir_handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide_dir.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        };
+        let Ok(handle) = dir_handle else {
+            return;
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+
+        let mut buf = vec![0u32; 4096];
+        let mut bytes_returned = 0u32;
+        loop {
+            let ok = unsafe {
+                ReadDirectoryChangesW(
+                    handle,
+                    buf.as_mut_ptr() as *mut _,
+                    (buf.len() * std::mem::size_of::<u32>()) as u32,
+                    false,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    Some(&mut bytes_returned),
+                    None,
+                    None,
+                )
+            };
+            if ok.is_err() || bytes_returned == 0 {
+                break;
+            }
+            let mut should_ingest = false;
+            let raw = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr() as *const u8, bytes_returned as usize)
+            };
+            let mut offset = 0usize;
+            while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= raw.len() {
+                let info =
+                    unsafe { &*(raw.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
+                let name_bytes = info.FileNameLength as usize;
+                let name_off = offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() - 2;
+                if name_off + name_bytes <= raw.len() {
+                    let utf16: Vec<u16> = raw[name_off..name_off + name_bytes]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c))
+                        .collect();
+                    let name = String::from_utf16_lossy(&utf16);
+                    if !service.should_ignore_watch_event(&name) {
+                        should_ingest = true;
+                    }
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(info.NextEntryOffset as usize);
+            }
+            if should_ingest {
+                std::thread::sleep(Duration::from_millis(500));
+                let _ = service.ingest_directory(&saves_dir, codepage, None);
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn spawn_saves_directory_watcher(
+    _service: std::sync::Arc<SaveAtlasService>,
+    _saves_dir: PathBuf,
+    _codepage: u32,
+) {
 }
 
 #[cfg(test)]
@@ -669,6 +840,14 @@ mod tests {
         assert_eq!(snap.nodes.len(), 1);
         assert!(snap.nodes[0].has_nvse_cosave);
         let node_id = snap.nodes[0].id.clone();
+
+        // Attempt to restore with path traversal node_id (CRITICAL #3) -> MUST FAIL!
+        assert!(svc
+            .restore_branch("..\\..\\evil", "SafeSlot", &saves_dir)
+            .is_err());
+        assert!(svc
+            .tag_branch(&saves_dir, "../bad", Some("НКР".to_string()))
+            .is_err());
 
         // Attempt to restore into existing live `Save1.fos` -> MUST FAIL (replace_existing = false)
         assert!(svc.restore_branch(&node_id, "Save1", &saves_dir).is_err());

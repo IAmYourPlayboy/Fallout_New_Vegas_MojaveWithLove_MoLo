@@ -709,26 +709,31 @@ void RegisterHandleSlot(ImmortalVfsRuntime& rt, HANDLE h, VfsHandleSlot slot) {
     if (h == nullptr || h == INVALID_HANDLE_VALUE) {
         return;
     }
-    ::AcquireSRWLockExclusive(&rt.srwlock);
+    // CRITICAL #5 fix: perform all path normalization & 8.3 expansion STRICTLY OUTSIDE g_vfs_srwlock!
+    std::wstring ow_key;
     if (slot.is_overwrite && !slot.physical_nt.empty()) {
         wchar_t ow_folded[kMaxVfsPathChars]{};
         size_t ow_len = 0;
         if (NormalizeWin32ToFoldedNtPath(Win32FromNtPath(slot.physical_nt), ow_folded, ow_len)) {
-            std::wstring key(ow_folded, ow_len);
-            auto it = rt.ow_path_map.find(key);
-            OverwritePathState* ps = nullptr;
-            if (it != rt.ow_path_map.end()) {
-                ps = it->second;
-            } else {
-                ps = rt.ow_pool.Acquire(key);
-                if (ps != nullptr) {
-                    rt.ow_path_map.emplace(std::move(key), ps);
-                }
-            }
+            ow_key.assign(ow_folded, ow_len);
+        }
+    }
+
+    ::AcquireSRWLockExclusive(&rt.srwlock);
+    if (!ow_key.empty()) {
+        auto it = rt.ow_path_map.find(ow_key);
+        OverwritePathState* ps = nullptr;
+        if (it != rt.ow_path_map.end()) {
+            ps = it->second;
+        } else {
+            ps = rt.ow_pool.Acquire(ow_key);
             if (ps != nullptr) {
-                ps->open_count += 1;
-                slot.ow_state = ps;
+                rt.ow_path_map.emplace(std::move(ow_key), ps);
             }
+        }
+        if (ps != nullptr) {
+            ps->open_count += 1;
+            slot.ow_state = ps;
         }
     }
     rt.handle_table[h] = std::move(slot);
@@ -2512,6 +2517,7 @@ NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
     if (slot.is_overwrite && slot.ow_state != nullptr) {
         bool reached_zero = false;
         bool was_delete_pending = false;
+        std::wstring current_ow_folded;
 
         ::AcquireSRWLockExclusive(&rt->srwlock);
         if (slot.opened_delete_on_close) {
@@ -2523,8 +2529,8 @@ NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
         reached_zero = (slot.ow_state->open_count == 0);
         if (reached_zero) {
             was_delete_pending = slot.ow_state->delete_pending;
-            const std::wstring key(slot.ow_state->folded_path, slot.ow_state->folded_len);
-            const auto map_it = rt->ow_path_map.find(key);
+            current_ow_folded.assign(slot.ow_state->folded_path, slot.ow_state->folded_len);
+            const auto map_it = rt->ow_path_map.find(current_ow_folded);
             if (map_it != rt->ow_path_map.end() && map_it->second == slot.ow_state) {
                 rt->ow_path_map.erase(map_it);
             }
@@ -2532,12 +2538,26 @@ NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
         }
         ::ReleaseSRWLockExclusive(&rt->srwlock);
 
-        // Strictly OUTSIDE g_vfs_srwlock: verify overwrite file vanished on NTFS before committing anti-zombie whiteout!
-        if (reached_zero && was_delete_pending && !slot.whiteout_committed &&
-            IsProtectedZone(slot.virtual_zone)) {
-            if (!QueryPhysicalAttrsRaw(slot.physical_nt) &&
-                DoesLowerLayerExist(*rt, slot.virtual_zone, slot.folded_virtual_rel)) {
-                AddWhiteout(*rt, slot.virtual_zone, slot.folded_virtual_rel);
+        // Strictly OUTSIDE g_vfs_srwlock: probe current post-rename overwrite path from OverwritePathState
+        // (IMPORTANT #1 fix: avoids stale slot.physical_nt / slot.folded_virtual_rel after Case 4 Branch 1 rename!)
+        if (reached_zero && was_delete_pending && !slot.whiteout_committed) {
+            std::wstring probe_nt = current_ow_folded.empty() ? slot.physical_nt : current_ow_folded;
+            Zone target_zone = slot.virtual_zone;
+            std::wstring target_rel = slot.folded_virtual_rel;
+            if (!current_ow_folded.empty()) {
+                std::wstring_view ow_rel;
+                if (rt->zones.Classify(current_ow_folded, ow_rel) == Zone::Overwrite) {
+                    Zone parsed_zone = Zone::Passthrough;
+                    std::wstring_view parsed_rel;
+                    if (ParseOverwriteRel(ow_rel, parsed_zone, parsed_rel)) {
+                        target_zone = parsed_zone;
+                        target_rel.assign(parsed_rel);
+                    }
+                }
+            }
+            if (IsProtectedZone(target_zone) && !QueryPhysicalAttrsRaw(probe_nt) &&
+                DoesLowerLayerExist(*rt, target_zone, target_rel)) {
+                AddWhiteout(*rt, target_zone, target_rel);
             }
         }
     }

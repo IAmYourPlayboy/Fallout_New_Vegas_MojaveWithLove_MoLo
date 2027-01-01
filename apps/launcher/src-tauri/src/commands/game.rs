@@ -25,7 +25,7 @@ use crate::ipc::pipe_server::{
 };
 use crate::ipc::protocol::{
     encode_v2_frame, CoreHelloPayload, IpcEnvelope, IpcEnvelopeV2, IpcKind, IpcLimitsPayload,
-    IpcMessage, IpcMessageV2, LauncherWelcomePayload,
+    IpcMessage, IpcMessageV2, LauncherWelcomePayload, LogEventPayload,
 };
 use crate::launcher::bootstrap::{
     check_steam_active_process, find_process_by_exact_path, now_unix_ms,
@@ -65,6 +65,13 @@ struct PongEvent {
     core_uptime_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RevPayload<'a, T: Serialize> {
+    state_rev: u64,
+    #[serde(flatten)]
+    inner: &'a T,
+}
+
 fn emit_via_gate<T: Serialize>(
     ui_gate: Option<&UiGateHandle>,
     event_name: &'static str,
@@ -74,6 +81,23 @@ fn emit_via_gate<T: Serialize>(
     if let Some(gate) = ui_gate {
         gate.emit_bridge(event_name, state_rev, payload);
     }
+}
+
+fn emit_rev_via_gate<T: Serialize>(
+    ui_gate: Option<&UiGateHandle>,
+    event_name: &'static str,
+    state_rev: u64,
+    payload: &T,
+) {
+    emit_via_gate(
+        ui_gate,
+        event_name,
+        state_rev,
+        &RevPayload {
+            state_rev,
+            inner: payload,
+        },
+    );
 }
 
 #[tauri::command]
@@ -516,6 +540,21 @@ pub async fn launch_game(
     let core_dll_bg = core_dll.clone();
     let runtime_cfg_bg = runtime_config_path.clone();
     let base_handshake = handshake.clone();
+    let welcome_profile_id = active_profile_id.to_string();
+    let welcome_log_level = selected_profile
+        .as_ref()
+        .map(|p| p.log_level.clone())
+        .unwrap_or_else(|| "info".to_string());
+    let welcome_enabled_modules: Vec<String> = {
+        let mut mods: Vec<String> = enabled_modules
+            .iter()
+            .filter_map(|(k, v)| if *v { Some(k.clone()) } else { None })
+            .collect();
+        if mods.is_empty() {
+            mods.push("CoreHeartbeat".to_string());
+        }
+        mods
+    };
 
     tokio::spawn(async move {
         let mut got_hello = false;
@@ -580,22 +619,29 @@ pub async fn launch_game(
                             if let Some(ref n) = net_opt {
                                 n.notify_activity_changed().await;
                             }
-                            let rev = {
+                            let (hello_rev, status_rev) = {
                                 let mut snap = snap_arc.lock().await;
-                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                let h_rev = snap.state_rev.saturating_add(1);
+                                let s_rev = h_rev.saturating_add(1);
+                                snap.state_rev = s_rev;
                                 snap.state = BridgeConnectionState::Connected;
                                 snap.pid = Some(hello.pid);
                                 snap.hello = Some(hello.clone());
                                 snap.message = Some("Мост MoLo.Core активен".to_string());
-                                snap.state_rev
+                                (h_rev, s_rev)
                             };
-                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:hello", rev, &hello);
+                            emit_rev_via_gate(
+                                ui_gate_opt.as_ref(),
+                                "bridge:hello",
+                                hello_rev,
+                                &hello,
+                            );
                             emit_via_gate(
                                 ui_gate_opt.as_ref(),
                                 "bridge:status",
-                                rev,
+                                status_rev,
                                 &BridgeStatusEvent {
-                                    state_rev: rev,
+                                    state_rev: status_rev,
                                     state: BridgeConnectionState::Connected,
                                     pid: Some(hello.pid),
                                     message: Some("Мост MoLo.Core активен".to_string()),
@@ -632,7 +678,7 @@ pub async fn launch_game(
                                 snap.logs.push_back(log_ev.clone());
                                 snap.state_rev
                             };
-                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
+                            emit_rev_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
                         }
                         IpcMessage::Pong(_) | IpcMessage::Ping(_) => {}
                         IpcMessage::CoreShutdown(bye) => {
@@ -675,16 +721,18 @@ pub async fn launch_game(
                                 xnvse_active: hello_v2.capabilities.xnvse_active,
                                 modules: hello_v2.modules.clone(),
                             };
-                            let rev = {
+                            let (hello_rev, status_rev) = {
                                 let mut snap = snap_arc.lock().await;
-                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                let h_rev = snap.state_rev.saturating_add(1);
+                                let s_rev = h_rev.saturating_add(1);
+                                snap.state_rev = s_rev;
                                 snap.state = BridgeConnectionState::Connected;
                                 snap.pid = Some(hello_v2.pid);
                                 snap.hello = Some(compat_hello.clone());
                                 snap.capabilities = hello_v2.capabilities.clone();
                                 snap.plugin_statuses = hello_v2.modules.clone();
                                 snap.message = Some("Мост MoLo.Core (IPC v2) активен".to_string());
-                                snap.state_rev
+                                (h_rev, s_rev)
                             };
                             let welcome = IpcEnvelopeV2 {
                                 v: 2,
@@ -695,9 +743,9 @@ pub async fn launch_game(
                                 ts_ms: now_unix_ms(),
                                 message: IpcMessageV2::LauncherWelcome(LauncherWelcomePayload {
                                     negotiated_ipc_version: 2,
-                                    profile_id: "default".to_string(),
-                                    log_level: "info".to_string(),
-                                    enabled_modules: vec!["CoreHeartbeat".to_string()],
+                                    profile_id: welcome_profile_id.clone(),
+                                    log_level: welcome_log_level.clone(),
+                                    enabled_modules: welcome_enabled_modules.clone(),
                                     enabled_capabilities: vec![
                                         "log".to_string(),
                                         "ipc".to_string(),
@@ -709,13 +757,18 @@ pub async fn launch_game(
                             if let Ok(raw) = encode_v2_frame(&welcome) {
                                 let _ = pipe_handle_bg.send_ctrl_frame(raw).await;
                             }
-                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:hello", rev, &compat_hello);
+                            emit_rev_via_gate(
+                                ui_gate_opt.as_ref(),
+                                "bridge:hello",
+                                hello_rev,
+                                &compat_hello,
+                            );
                             emit_via_gate(
                                 ui_gate_opt.as_ref(),
                                 "bridge:status",
-                                rev,
+                                status_rev,
                                 &BridgeStatusEvent {
-                                    state_rev: rev,
+                                    state_rev: status_rev,
                                     state: BridgeConnectionState::Connected,
                                     pid: Some(hello_v2.pid),
                                     message: Some("Мост MoLo.Core (IPC v2) активен".to_string()),
@@ -729,7 +782,7 @@ pub async fn launch_game(
                                 snap.capabilities = cap_ev.capabilities.clone();
                                 snap.state_rev
                             };
-                            emit_via_gate(
+                            emit_rev_via_gate(
                                 ui_gate_opt.as_ref(),
                                 "bridge:capabilities",
                                 rev,
@@ -743,7 +796,7 @@ pub async fn launch_game(
                                 snap.vfs_status = Some(vfs.clone());
                                 snap.state_rev
                             };
-                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:vfs_status", rev, &vfs);
+                            emit_rev_via_gate(ui_gate_opt.as_ref(), "bridge:vfs_status", rev, &vfs);
                         }
                         IpcMessageV2::SaveEvent(sev) => {
                             let rev = {
@@ -755,7 +808,7 @@ pub async fn launch_game(
                                 snap.save_events.push_back(sev.clone());
                                 snap.state_rev
                             };
-                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:save_event", rev, &sev);
+                            emit_rev_via_gate(ui_gate_opt.as_ref(), "bridge:save_event", rev, &sev);
                         }
                         IpcMessageV2::ModuleStatusChanged(fault)
                         | IpcMessageV2::CoreFault(fault) => {
@@ -768,7 +821,7 @@ pub async fn launch_game(
                                 snap.faults.push_back(fault.clone());
                                 snap.state_rev
                             };
-                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:fault", rev, &fault);
+                            emit_rev_via_gate(ui_gate_opt.as_ref(), "bridge:fault", rev, &fault);
                         }
                         IpcMessageV2::LogEvent(log_ev) => {
                             let rev = {
@@ -780,7 +833,7 @@ pub async fn launch_game(
                                 snap.logs.push_back(log_ev.clone());
                                 snap.state_rev
                             };
-                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
+                            emit_rev_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
                         }
                         IpcMessageV2::CoreShutdown(bye) => {
                             return_final(
@@ -883,7 +936,7 @@ pub async fn launch_game(
                 let dumps_dir = data_dir.join("dumps");
 
                 let (next_mode, next_hs) = if let Some(new_pid) = found_pid {
-                    let watcher_pid = spawn_named_dump_watcher(
+                    let watcher_pid = match spawn_named_dump_watcher(
                         &bootstrapper_bg,
                         new_pid,
                         &shm_name,
@@ -892,7 +945,29 @@ pub async fn launch_game(
                         &dumps_dir,
                     )
                     .await
-                    .unwrap_or(0);
+                    {
+                        Ok(wpid) => wpid,
+                        Err(err) => {
+                            let warn_ev = LogEventPayload {
+                                level: "warn".to_string(),
+                                module: "Launcher".to_string(),
+                                message: format!(
+                                    "Не удалось запустить dump-watcher при relaunch-attach: {err}"
+                                ),
+                            };
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                if snap.logs.len() >= MAX_STORED_LOGS {
+                                    snap.logs.pop_front();
+                                }
+                                snap.logs.push_back(warn_ev.clone());
+                                snap.state_rev
+                            };
+                            emit_rev_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &warn_ev);
+                            0
+                        }
+                    };
                     (
                         LaunchMode::RelaunchAttach { pid: new_pid },
                         SessionHandshakeFile::for_relaunch_attach(

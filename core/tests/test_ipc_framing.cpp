@@ -93,6 +93,8 @@ TEST_CASE("SafeParseJson and SafeDumpJson never throw on broken JSON or invalid 
         "event", "log.event", 4, true, std::nullopt, 1000,
         nlohmann::json{{"level", "info"}, {"module", "M"}, {"message", std::string(kMaxV2FrameBytes, 'A')}}));
     REQUIRE_FALSE(ValidateV2Frame(over_v2, 2).Ok());
+    // I-2 regression: EncodeFrame must also reject v:2 frames exceeding kMaxV2FrameBytes
+    REQUIRE_FALSE(EncodeFrame(over_v2).Ok());
 }
 
 TEST_CASE("Async WriteLoop keeps logging to disk on pipe disconnect and caps shutdown drain at 200ms",

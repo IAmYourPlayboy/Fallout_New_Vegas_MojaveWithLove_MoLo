@@ -52,6 +52,7 @@ export interface ModuleStatusPayload {
 }
 
 export interface CoreHelloPayload {
+  state_rev?: number;
   pid: number;
   core_version: string;
   edition: string;
@@ -62,6 +63,7 @@ export interface CoreHelloPayload {
 }
 
 export interface LogEventPayload {
+  state_rev?: number;
   level: "debug" | "info" | "warn" | "error" | string;
   module: string;
   message: string;
@@ -75,6 +77,7 @@ export interface BridgeCapabilities {
 }
 
 export interface CapabilitiesChangedPayload {
+  state_rev?: number;
   capabilities: BridgeCapabilities;
   reason: string;
 }
@@ -87,6 +90,7 @@ export interface VfsRecentEvent {
 }
 
 export interface VfsStatusPayload {
+  state_rev?: number;
   vfs_mode: string;
   vfs_hits: number;
   vfs_cow_count: number;
@@ -96,12 +100,14 @@ export interface VfsStatusPayload {
 }
 
 export interface SaveEventPayload {
+  state_rev?: number;
   event_kind: string;
   path_utf8: string;
   source: string;
 }
 
 export interface CoreFaultPayload {
+  state_rev?: number;
   module_id: string;
   status: string;
   seh_code: string | null;
@@ -239,6 +245,7 @@ export interface SaveAtlasNode {
   edge_kind: SaveEdgeKind;
   branch_tag: string | null;
   thumb_path: string | null;
+  thumb_data_url?: string | null;
   backup_size_bytes: number;
 }
 

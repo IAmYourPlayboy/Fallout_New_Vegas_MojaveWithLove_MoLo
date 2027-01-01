@@ -34,6 +34,20 @@ constexpr size_t kMaxMidTargets = 256;
 std::atomic<HookSlab::MidChain*> g_mid_chain_slots[kMaxMidTargets]{};
 std::atomic<size_t> g_mid_chain_next{0};
 
+struct GlobalQuarantineRing {
+    struct Slot {
+        std::atomic<uint32_t> ready{0};
+        uint32_t seh_code = 0;
+        char plugin_id[33]{};
+        char detail[64]{};
+    };
+    static constexpr size_t kCap = 32;
+    std::atomic<uint32_t> write_idx{0};
+    Slot slots[kCap]{};
+};
+
+GlobalQuarantineRing g_quarantine_ring{};
+
 template <size_t Idx>
 void MidHookEntryTrampoline(safetyhook::Context& ctx) {
     auto* chain = g_mid_chain_slots[Idx].load(std::memory_order_acquire);
@@ -312,8 +326,6 @@ void HookSlab::DispatchMidChain(MidChain* chain, void* safetyhook_ctx_void) noex
         }
 
         slot->in_flight.fetch_sub(1, std::memory_order_seq_cst);
-        // Restore saved_err on BOTH normal and __except exit paths!
-        ::SetLastError(saved_err);
 
         if (!ok && slot->owner != nullptr) {
             const uint32_t faults = slot->owner->fault_count.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -321,13 +333,54 @@ void HookSlab::DispatchMidChain(MidChain* chain, void* safetyhook_ctx_void) noex
                 const bool first_quarantine =
                     !slot->owner->quarantined.exchange(true, std::memory_order_acq_rel);
                 slot->active.store(0, std::memory_order_seq_cst);
-                if (first_quarantine && slot->owner->on_quarantine) {
-                    slot->owner->on_quarantine(
-                        slot->owner->plugin_id, seh_code, "mid_hook_3_faults_quarantined");
+                if (first_quarantine) {
+                    PushQuarantineEventLockFree(
+                        slot->owner->plugin_id.c_str(), seh_code, "mid_hook_3_faults_quarantined");
+                    if (slot->owner->on_quarantine) {
+                        slot->owner->on_quarantine(
+                            slot->owner->plugin_id, seh_code, "mid_hook_3_faults_quarantined");
+                    }
                 }
             }
         }
+        // CRITICAL #4 fix: restore saved_err as the VERY LAST step on BOTH normal and __except/quarantine paths!
+        ::SetLastError(saved_err);
     }
+}
+
+void HookSlab::PushQuarantineEventLockFree(
+    const char* plugin_id,
+    uint32_t seh_code,
+    const char* detail) noexcept {
+    const uint32_t idx = g_quarantine_ring.write_idx.fetch_add(1, std::memory_order_acq_rel) %
+                         GlobalQuarantineRing::kCap;
+    auto& s = g_quarantine_ring.slots[idx];
+    s.ready.store(0, std::memory_order_release);
+    s.seh_code = seh_code;
+    std::memset(s.plugin_id, 0, sizeof(s.plugin_id));
+    if (plugin_id != nullptr) {
+        const size_t n = std::min<size_t>(std::strlen(plugin_id), sizeof(s.plugin_id) - 1);
+        std::memcpy(s.plugin_id, plugin_id, n);
+    }
+    std::memset(s.detail, 0, sizeof(s.detail));
+    if (detail != nullptr) {
+        const size_t n = std::min<size_t>(std::strlen(detail), sizeof(s.detail) - 1);
+        std::memcpy(s.detail, detail, n);
+    }
+    s.ready.store(1, std::memory_order_release);
+}
+
+std::vector<HookSlab::QuarantineEvent> HookSlab::DrainPendingQuarantineEvents() {
+    std::vector<QuarantineEvent> out;
+    for (size_t i = 0; i < GlobalQuarantineRing::kCap; ++i) {
+        auto& s = g_quarantine_ring.slots[i];
+        uint32_t expected = 1;
+        if (s.ready.compare_exchange_strong(
+                expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            out.push_back(QuarantineEvent{std::string(s.plugin_id), s.seh_code, std::string(s.detail)});
+        }
+    }
+    return out;
 }
 
 int32_t HookSlab::CreateMidHook(
@@ -537,6 +590,19 @@ int32_t HookSlab::DestroyHook(HookOwnerState* owner, uint64_t handle) {
         is_inline_unsafe = meta.is_inline_unsafe;
         meta.active.store(0, std::memory_order_seq_cst);
         handle_to_slot_.erase(it);
+
+        // IMPORTANT #3 fix: prune destroyed mid-hook slot from chain->ordered_slots so 64+ churn never drops hooks!
+        if (!is_inline_unsafe) {
+            const auto cit = mid_chains_.find(meta.target_va32);
+            if (cit != mid_chains_.end() && cit->second != nullptr) {
+                MidChain* chain = cit->second;
+                ::AcquireSRWLockExclusive(&chain->lock);
+                chain->ordered_slots.erase(
+                    std::remove(chain->ordered_slots.begin(), chain->ordered_slots.end(), &meta),
+                    chain->ordered_slots.end());
+                ::ReleaseSRWLockExclusive(&chain->lock);
+            }
+        }
     }
 
     // inline_unsafe is strictly disable-only (returns immediately); mid waits Dekker seq_cst in_flight == 0 outside lock!

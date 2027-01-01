@@ -171,9 +171,13 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         }));
       },
       onHello: (hello) => {
+        if (!acceptRev(hello.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: hello.state_rev ?? prev.state_rev,
           state: "connected",
           pid: hello.pid,
           hello,
@@ -192,9 +196,13 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         }));
       },
       onLog: (log) => {
+        if (!acceptRev(log.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: log.state_rev ?? prev.state_rev,
           logs: [...prev.logs.slice(-499), log],
         }));
       },
@@ -206,30 +214,46 @@ export function useMoLoBridge(): UseMoLoBridgeResult {
         appendPingSample(pong.nonce, pong.rtt_ms);
       },
       onCapabilities: (ev) => {
+        if (!acceptRev(ev.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: ev.state_rev ?? prev.state_rev,
           capabilities: ev.capabilities,
         }));
       },
       onVfsStatus: (vfs) => {
+        if (!acceptRev(vfs.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: vfs.state_rev ?? prev.state_rev,
           vfs_status: vfs,
         }));
       },
       onSaveEvent: (sev) => {
+        if (!acceptRev(sev.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: sev.state_rev ?? prev.state_rev,
           save_events: [...(prev.save_events ?? []).slice(-31), sev],
         }));
       },
       onFault: (fault) => {
+        if (!acceptRev(fault.state_rev)) {
+          return;
+        }
         receivedLiveEvent = true;
         setBridge((prev) => ({
           ...prev,
+          state_rev: fault.state_rev ?? prev.state_rev,
           faults: [...(prev.faults ?? []).slice(-31), fault],
         }));
       },
