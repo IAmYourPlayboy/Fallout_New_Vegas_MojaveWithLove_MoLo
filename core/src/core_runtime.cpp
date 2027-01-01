@@ -371,22 +371,64 @@ void CoreRuntime::Run() {
     }
 
     // Signal Phase 1 completion BEFORE heavy Phase 2 work (SHA-256, PatternScanner, module attach)
+    // Keep SharedMemoryLayout mapped for the lifetime of CoreRuntime so CrashMailbox stays live!
+    SharedMemoryLayout* active_shm_layout = nullptr;
+    UniqueHandle named_crash_req;
+    UniqueHandle named_crash_done;
+
     if (use_direct_handles && init_handles.shared_mem != nullptr) {
-        auto* p1 = static_cast<Phase1State*>(
+        active_shm_layout = static_cast<SharedMemoryLayout*>(
             ::MapViewOfFile(init_handles.shared_mem, FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemBytes));
-        if (p1 != nullptr) {
+        if (active_shm_layout != nullptr) {
             const auto dur_ms = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - phase1_start)
                     .count());
-            p1->struct_size = sizeof(Phase1State);
-            p1->phase1_duration_ms = dur_ms;
-            p1->vfs_rules_count = 0;
-            p1->status = static_cast<uint32_t>(Phase1Status::Ok);
-            ::UnmapViewOfFile(p1);
+            active_shm_layout->phase1.struct_size = sizeof(Phase1State);
+            active_shm_layout->phase1.phase1_duration_ms = dur_ms;
+            active_shm_layout->phase1.vfs_rules_count = 0;
+            active_shm_layout->phase1.status = static_cast<uint32_t>(Phase1Status::Ok);
+
+            CrashMailboxBinding binding{};
+            binding.mailbox = &active_shm_layout->mailbox;
+            binding.req_event = init_handles.crash_req;
+            binding.done_event = init_handles.crash_done;
+            binding.watcher_process = reinterpret_cast<HANDLE>(
+                static_cast<uintptr_t>(active_shm_layout->phase1.watcher_process_handle));
+            SetGlobalCrashMailbox(binding);
         }
         if (init_handles.phase1_done != nullptr) {
             ::SetEvent(init_handles.phase1_done);
+        }
+    } else if (active_hs.has_value() && !active_hs->crash_shm_name.empty()) {
+        if (named_shm_view != nullptr) {
+            active_shm_layout = reinterpret_cast<SharedMemoryLayout*>(named_shm_view);
+            named_shm_view = nullptr;
+        } else {
+            const std::wstring wshm = Utf8ToWide(active_hs->crash_shm_name);
+            named_shm_handle.Reset(
+                ::OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wshm.c_str()));
+            if (named_shm_handle) {
+                active_shm_layout = static_cast<SharedMemoryLayout*>(::MapViewOfFile(
+                    named_shm_handle.Get(), FILE_MAP_ALL_ACCESS, 0, 0, kSharedMemBytes));
+            }
+        }
+        if (active_shm_layout != nullptr && !active_hs->crash_req_event.empty() &&
+            !active_hs->crash_done_event.empty()) {
+            named_crash_req.Reset(::OpenEventW(
+                EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE,
+                Utf8ToWide(active_hs->crash_req_event).c_str()));
+            named_crash_done.Reset(::OpenEventW(
+                EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE,
+                Utf8ToWide(active_hs->crash_done_event).c_str()));
+            if (named_crash_req && named_crash_done) {
+                CrashMailboxBinding binding{};
+                binding.mailbox = &active_shm_layout->mailbox;
+                binding.req_event = named_crash_req.Get();
+                binding.done_event = named_crash_done.Get();
+                binding.watcher_process = verified_watcher_handle.Get();
+                SetGlobalCrashMailbox(binding);
+            }
         }
     }
     if (named_shm_view != nullptr) {

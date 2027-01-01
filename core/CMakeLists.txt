@@ -50,7 +50,6 @@ target_include_directories(molo_core_lib PUBLIC
 target_link_libraries(molo_core_lib PUBLIC
     nlohmann_json::nlohmann_json
     bcrypt
-    dbghelp
 )
 
 if(MSVC)
@@ -75,11 +74,13 @@ endif()
 
 add_executable(molo-bootstrap-x86
     src/bootstrap/main.cpp
+    src/bootstrap/dump_watcher.cpp
 )
 
 target_link_libraries(molo-bootstrap-x86 PRIVATE
     molo_core_lib
     shell32
+    advapi32
 )
 
 if(MSVC)
@@ -111,3 +112,6 @@ include(CTest)
 add_test(NAME molo_core_tests COMMAND molo_core_tests)
 add_test(NAME test_phase1_crash_mailbox COMMAND molo_core_tests "[test_phase1_crash_mailbox]")
 add_test(NAME a4_handle_whitelist_audit COMMAND molo_core_tests "[a4_handle_whitelist_audit]")
+add_test(NAME c2_stack_overflow_and_storm COMMAND molo_core_tests "[c2_stack_overflow_and_storm]")
+add_test(NAME c3_dead_watcher_immediate_break COMMAND molo_core_tests "[c3_dead_watcher_immediate_break]")
+add_test(NAME c4_dump_rotation_and_sanitize COMMAND molo_core_tests "[c4_dump_rotation_and_sanitize]")

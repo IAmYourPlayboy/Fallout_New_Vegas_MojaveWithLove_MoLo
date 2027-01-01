@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "molo/dump_watcher.hpp"
 #include "molo/phase1_shared.hpp"
 #include "molo/session_handshake.hpp"
 #include "molo/win32_raii.hpp"
@@ -569,42 +570,6 @@ int RunSteamAttach(
     return 0;
 }
 
-int RunBasicDumpWatcherStub(HANDLE game_handle, DWORD target_pid, HANDLE shm_h, HANDLE req_h,
-                            HANDLE done_h, const std::wstring& shm_name,
-                            const std::wstring& req_name, const std::wstring& done_name) {
-    // Strip inherit flags immediately
-    HANDLE inherited[4] = {game_handle, shm_h, req_h, done_h};
-    for (HANDLE h : inherited) {
-        if (h != nullptr) {
-            ::SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-        }
-    }
-
-    UniqueHandle owned_shm;
-    UniqueHandle owned_req;
-    UniqueHandle owned_done;
-    UniqueHandle owned_game;
-
-    if (shm_h == nullptr && !shm_name.empty()) {
-        owned_shm.Reset(::CreateFileMappingW(
-            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-            static_cast<DWORD>(molo::kSharedMemBytes), shm_name.c_str()));
-        owned_req.Reset(::CreateEventW(nullptr, FALSE, FALSE, req_name.c_str()));
-        owned_done.Reset(::CreateEventW(nullptr, FALSE, FALSE, done_name.c_str()));
-        EmitSuccess(::GetCurrentProcessId(), "dump-watcher");
-    }
-
-    HANDLE target = game_handle;
-    if (target == nullptr && target_pid != 0) {
-        owned_game.Reset(::OpenProcess(SYNCHRONIZE, FALSE, target_pid));
-        target = owned_game.Get();
-    }
-    if (target != nullptr) {
-        ::WaitForSingleObject(target, INFINITE);
-    }
-    return 0;
-}
-
 }  // namespace
 
 int main() {
@@ -691,9 +656,17 @@ int main() {
     ::LocalFree(argv);
 
     if (mode == L"dump-watcher") {
-        (void)dump_dir;
-        return RunBasicDumpWatcherStub(game_handle, target_pid, shm_handle, req_event, done_event,
-                                       shm_name, req_name, done_name);
+        molo::DumpWatcherArgs wargs{};
+        wargs.target_pid = target_pid;
+        wargs.shm_handle = shm_handle;
+        wargs.req_event = req_event;
+        wargs.done_event = done_event;
+        wargs.game_handle = game_handle;
+        wargs.shm_name = shm_name;
+        wargs.req_name = req_name;
+        wargs.done_name = done_name;
+        wargs.dump_dir = dump_dir;
+        return molo::RunDumpWatcherMode(wargs);
     }
 
     if (exe.empty() || dll.empty()) {
