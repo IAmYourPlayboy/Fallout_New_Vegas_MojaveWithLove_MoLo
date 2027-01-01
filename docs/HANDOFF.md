@@ -9,9 +9,9 @@
   - `M0 — v0.1 Foundation Platform` (merged to `main` & live-verified on Steam FNV PCR `22490`)
   - `M0.2 — v0.2 Engineering Launcher Suite` (implemented, hardened, built with `VERIFIED_NO_CFG_DEV`, and live-verified with real `molo.config.json` plumbing on Steam FNV PCR `22490` — `601/601` files unchanged!)
   - **`v0.3` Netcode Consolidated Giga-Plan (`v16`, commit `82772c1`):** `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md` — FNV-grounded, Apple-trimmed 4 blocks, saturated & converged across 6 bug rounds + 8 improvement/bug rounds (`pro`) to **`HIGH=0, MEDIUM=0, CRITICAL=0, IMPORTANT=0, MINOR=0`**.
-  - **`v0.4` System Bridges & Modder SDK Design Spec (`v7`, Approach A, commit `8470e06`):** `docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md` — 3-layer bus (`ntdll`-VFS + `ipc-v2` + C POD ABI `molo_plugin_v1.h` + out-of-process 32-bit `dump-watcher` + virtual `/MT` `molo_xnvse_shim.dll` + 2 zero-plugins `molo_ini_vfs_guard` & `molo_save_atlas`), converged across 7 `pro` rounds to **`HIGH=0, MEDIUM=0, CRITICAL=0, IMPORTANT=0`**.
-- **Next Active Task (User Requested for Fresh Account):**
-  - Fresh-eyes independent review & refinement of **`docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md` (`v7`)** — double-check the design system, DX/ergonomics for both internal dogfooding and 3rd-party FNV modders, low-level Win32/x86/WOW64/VFS/ABI traps, and seam consistency with `v0.3` Giga-Plan `v16` + live `v0.2` code.
+  - **`v0.4` System Bridges & Modder SDK Design Spec (`v10`, Approach A):** `docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md` — 3-layer bus (`ntdll`-VFS + `ipc-v2` [13 types] + canonical C POD ABI `molo_plugin_v1.h` + C++20 `molo_sdk.hpp` + `query_bridge` seam for M2–M5 + out-of-process 32-bit `dump-watcher` + virtual `/MT` `molo_xnvse_shim.dll` + `molo_ini_vfs_preset` / `molo_save_atlas` reusing `fos.rs` / `examples/hello_molo_plugin/`), hardened through 7 initial rounds + fresh 2-sided SDK/Win32 audit to **`CRITICAL=0, IMPORTANT=0`**.
+- **Next Active Task:**
+  - After user sign-off on `v10`, merge `feat/v0.2-launcher-suite` → `main` (and push), cut `feat/v0.3-social-netcode` from `main`, and execute `v0.3` Phases 0–6 via strict TDD!
 
 ## What Shipped in `v0.2`
 - **Hardening Pass (all `v0.1` review minors resolved):** Extended `tools/verify-legal.ps1` (`.nif/.dds/.lip/.egm/.tri/.ogg/.mp3/.wav`, `FalloutNVLauncher.exe`, `core.quotepath=false`), pinned CMake `FetchContent` SHA-256 `URL_HASH`, `PeSummary::text_rva` bounds checks, restrictive Tauri CSP, `.reject_remote_clients(true)` Named Pipe, strict IPC v1 validation, `SHGetKnownFolderPath(FOLDERID_Documents)`, atomic file writes (`MoveFileExW`), and persisted `SocialProfileConfig`.
@@ -54,6 +54,7 @@
   - `nlohmann/json v3.11.3` (`json.tar.xz`): `d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d`
   - `Catch2 v3.7.1` (`v3.7.1.tar.gz`): `c991b247a1a0d7bb9c39aa35faf0fe9e19764213f28ffba3109388e62ee0269c`
 
-## Next Exact Task (Fresh-Account Rotation)
-1. **Fresh-Eyes Deep Audit of System Bridges & Modder SDK Spec (`v7`):** Read `GEMINI.md`, `docs/HANDOFF.md`, `docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md`, `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md`, plus `core/` (`module.hpp`, `bridges.hpp`, `module_host.cpp`, `core_runtime.cpp`, `bootstrap/main.cpp`, `dllmain.cpp`) and `apps/launcher/src-tauri/src/ipc/pipe_server.rs` / `launcher/bootstrap.rs`. Audit the SDK design system (developer ergonomics for both internal `MoLo` features & 3rd-party modders, C-ABI completeness, `ntdll`-VFS edge cases, `ipc-v2` contract, `xNVSE` coexistence, and seam alignment with `v0.3` `UiGate`/`ActivitySource`), patch any genuine findings directly into the spec, and report back before starting code.
-2. **After Spec Sign-Off:** Merge `feat/v0.2-launcher-suite` → `main` (and push), cut `feat/v0.3-social-netcode` from `main`, and execute `v0.3` Phases 0–6 via strict TDD.
+## Next Exact Task (Ready for Code Execution)
+1. **Merge & Branch:** Merge `feat/v0.2-launcher-suite` → `main` (push to GitHub), cut `feat/v0.3-social-netcode` from `main`.
+2. **Execute `v0.3` Giga-Plan (`v16`):** Phases 0–6 via strict TDD (`shared/molo-net-proto`, `services/molo-chat-server` 4-file Apple monolith, `apps/launcher/src-tauri/src/net/` + `fos.rs` + unconditional `UiGate` + `v0.2` refactor, `molo-net-loadgen` + live Steam PCR `601/601`).
+3. **Execute `v0.4` System Bridges & Modder SDK (`v10`):** Phase 0 empirical `RunDirect` gate without `steam_appid.txt` on `SteamPCR 22490` + 11 live `v0.2` hardening fixes, followed by Phases 1–4.
