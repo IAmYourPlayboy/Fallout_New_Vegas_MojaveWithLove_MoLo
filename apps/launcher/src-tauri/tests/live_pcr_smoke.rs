@@ -207,3 +207,52 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
         log_size
     );
 }
+
+#[test]
+#[ignore = "Read-only live check against local My Games\\FalloutNV\\Saves and ReadOnly Fallout.ini"]
+fn live_read_only_fos_and_ini_integrity_smoke() {
+    use molo_launcher_lib::fos::{default_saves_dir, poll_latest_fos_in_dir};
+    use molo_launcher_lib::ini::{default_ini_dir, read_game_ini_in_dir};
+    use sha2::{Digest, Sha256};
+
+    let ini_dir = default_ini_dir().expect("resolve Documents/My Games/FalloutNV");
+    let fallout_ini = ini_dir.join("Fallout.ini");
+    let ini_bytes_before = fs::read(&fallout_ini).expect("read Fallout.ini");
+    let ini_ro_before = fs::metadata(&fallout_ini)
+        .expect("meta Fallout.ini")
+        .permissions()
+        .readonly();
+    let hash_before = format!("{:x}", Sha256::digest(&ini_bytes_before));
+
+    let read_res = read_game_ini_in_dir(&ini_dir, &default_data_dir()).expect("read_game_ini_in_dir");
+    assert!(read_res.fallout_ini_present);
+    assert_eq!(read_res.fallout_ini_readonly, ini_ro_before);
+
+    if let Some(saves_dir) = default_saves_dir() {
+        if saves_dir.is_dir() {
+            let started = std::time::Instant::now();
+            if let Some(hdr) = poll_latest_fos_in_dir(&saves_dir, 1251) {
+                let elapsed_ms = started.elapsed().as_millis();
+                println!(
+                    "LIVE FOS PARSE ({elapsed_ms} ms): player='{}' lvl={} loc='{}' playtime='{}' ({}x{})",
+                    hdr.player_name, hdr.player_level, hdr.location, hdr.playtime, hdr.width, hdr.height
+                );
+                assert!(!hdr.location.is_empty());
+            } else {
+                println!("No .fos files present in {}", saves_dir.display());
+            }
+        }
+    }
+
+    let ini_bytes_after = fs::read(&fallout_ini).expect("re-read Fallout.ini");
+    let ini_ro_after = fs::metadata(&fallout_ini)
+        .expect("re-meta Fallout.ini")
+        .permissions()
+        .readonly();
+    let hash_after = format!("{:x}", Sha256::digest(&ini_bytes_after));
+    assert_eq!(hash_before, hash_after, "Fallout.ini bytes must never change");
+    assert_eq!(ini_ro_before, ini_ro_after, "Fallout.ini ReadOnly attr must never change");
+    println!(
+        "LIVE INI + FOS READ-ONLY CHECK PASSED: Fallout.ini readonly={ini_ro_after}, sha256={hash_after}"
+    );
+}

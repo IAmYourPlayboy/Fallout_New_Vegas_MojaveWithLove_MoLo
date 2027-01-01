@@ -32,7 +32,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
-use socket2::{SockRef, TcpKeepalive};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncWrite, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify, Semaphore};
@@ -350,9 +350,12 @@ fn parse_der_cert_not_after_unix(der: &[u8]) -> Option<i64> {
     parse_time(t_after, after_bytes)
 }
 
-fn tune_accepted_tcp(stream: &TcpStream) {
+fn tune_accepted_tcp(stream: &TcpStream, tcp_sndbuf: Option<usize>) {
     let sock = SockRef::from(stream);
     let _ = sock.set_nodelay(true);
+    if let Some(sz) = tcp_sndbuf {
+        let _ = sock.set_send_buffer_size(sz);
+    }
     let ka = TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
@@ -1337,9 +1340,28 @@ pub async fn start_edge_server(cfg: EdgeConfig, hub: Arc<Hub>) -> Result<EdgeSer
     tls_cfg.ticketer = ticketer;
     let tls_acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
 
-    let listener = TcpListener::bind(cfg.bind_addr)
-        .await
+    let tcp_sndbuf = std::env::var("MOLO_TCP_SNDBUF")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v >= 4096);
+
+    let sock = Socket::new(
+        Domain::for_address(cfg.bind_addr),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )
+    .map_err(|e| format!("create edge socket failed: {e}"))?;
+    #[cfg(unix)]
+    let _ = sock.set_reuse_address(true);
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+    sock.bind(&cfg.bind_addr.into())
         .map_err(|e| format!("bind edge {} failed: {e}", cfg.bind_addr))?;
+    sock.listen(4096)
+        .map_err(|e| format!("listen(4096) edge {} failed: {e}", cfg.bind_addr))?;
+    let std_listener: std::net::TcpListener = sock.into();
+    let listener = TcpListener::from_std(std_listener)
+        .map_err(|e| format!("tokio TcpListener::from_std failed: {e}"))?;
     let listen_addr = listener
         .local_addr()
         .map_err(|e| format!("edge local_addr failed: {e}"))?;
@@ -1465,7 +1487,7 @@ pub async fn start_edge_server(cfg: EdgeConfig, hub: Arc<Hub>) -> Result<EdgeSer
                         continue;
                     }
 
-                    tune_accepted_tcp(&tcp);
+                    tune_accepted_tcp(&tcp, tcp_sndbuf);
                     let peer_ip = peer_addr.ip().to_canonical();
                     if shared.hub.is_ip_banned(peer_ip) {
                         drop(conn_guard);

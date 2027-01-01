@@ -449,7 +449,27 @@ async fn run_server_main() -> Result<(), String> {
         edge_handle.listen_addr, bound_health, hub.server_epoch
     );
 
-    // Wait for Ctrl-C / SIGTERM
+    // Wait for Ctrl-C / SIGTERM (or optional MOLO_STOP_ON_STDIN_EOF=1 for cross-platform loadgen drain testing)
+    let stop_on_stdin_eof = std::env::var("MOLO_STOP_ON_STDIN_EOF").is_ok_and(|v| v == "1");
+    let stdin_eof_fut = async move {
+        if !stop_on_stdin_eof {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(|| {
+            use std::io::Read;
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 16];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+    };
+
     #[cfg(unix)]
     {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -457,11 +477,15 @@ async fn run_server_main() -> Result<(), String> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = sigterm.recv() => {}
+            _ = stdin_eof_fut => {}
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = stdin_eof_fut => {}
+        }
     }
 
     // Zero-Loss Graceful Shutdown (v16 §3.3)
