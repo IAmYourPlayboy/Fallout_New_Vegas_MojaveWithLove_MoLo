@@ -24,20 +24,35 @@ export interface GlobalChatDockProps {
   onClearLocal: () => void;
 }
 
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function isMentionOfSelf(
   body: string,
   callsign: string,
   peerTag: string | null,
 ): boolean {
-  const lower = body.toLowerCase();
-  const cs = callsign.trim().toLowerCase();
+  const cs = callsign.trim();
   if (cs.length < 2) {
     return false;
   }
-  if (peerTag && lower.includes(`@${cs}#${peerTag.toLowerCase()}`)) {
-    return true;
+  const escaped = escapeRegExp(cs);
+  const re = new RegExp(
+    `(?:^|[^\\p{L}\\p{N}_-])@${escaped}(?:#([0-9a-f]{4}))?(?=$|[^\\p{L}\\p{N}_-])`,
+    "giu",
+  );
+  const myTag = peerTag?.toLowerCase() ?? null;
+  for (const match of body.matchAll(re)) {
+    const mentionedTag = match[1]?.toLowerCase();
+    if (mentionedTag === undefined) {
+      return true;
+    }
+    if (myTag !== null && mentionedTag === myTag) {
+      return true;
+    }
   }
-  return lower.includes(`@${cs}`);
+  return false;
 }
 
 export function GlobalChatDock({
@@ -216,9 +231,11 @@ export function GlobalChatDock({
                     type="button"
                     className="btn btn-primary btn-sm"
                     onClick={() => {
-                      void onSendSignal(sig.from_peer_id, 2).then(() =>
-                        onDismissInvite(sig.signal_id),
-                      );
+                      void onSendSignal(sig.from_peer_id, 2).then((ok) => {
+                        if (ok) {
+                          void onDismissInvite(sig.signal_id);
+                        }
+                      });
                     }}
                   >
                     {RU.chat.waveReplyBtn}

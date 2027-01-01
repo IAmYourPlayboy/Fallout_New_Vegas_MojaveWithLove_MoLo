@@ -51,9 +51,9 @@ pub struct OutboxEntry {
     pub channel_id: u16,
     pub body: String,
     pub created_ts_ms: u64,
-    #[serde(default)]
+    #[serde(default, with = "u64_serde::u64_str")]
     pub server_epoch: u64,
-    #[serde(default)]
+    #[serde(default, with = "u64_serde::opt_u64_str")]
     pub acked_seq: Option<u64>,
     pub status: OutboxStatus,
 }
@@ -372,15 +372,16 @@ impl ClientSyncState {
 
         if welcome_server_epoch != self.cache.server_epoch || any_head_rolled_back {
             self.cache.server_epoch = welcome_server_epoch;
+            self.cache.channels = Default::default();
             self.cache.last_applied_seq = [0; NUM_BUILTIN_CHANNELS];
             self.cache.last_read_seq = [0; NUM_BUILTIN_CHANNELS];
             self.pending_live = Default::default();
             self.cache.needs_fresh_tail = [true; NUM_BUILTIN_CHANNELS];
             self.mark_next_gap = [true; NUM_BUILTIN_CHANNELS];
+            // Drop stale acked-but-undelivered outbox entries from the previous epoch/backup
+            self.cache.outbox.retain(|e| e.acked_seq.is_none());
             for entry in &mut self.cache.outbox {
-                if entry.acked_seq.is_none()
-                    && matches!(entry.status, OutboxStatus::Pending | OutboxStatus::Sending)
-                {
+                if matches!(entry.status, OutboxStatus::Pending | OutboxStatus::Sending) {
                     entry.status = OutboxStatus::Failed {
                         reason: "Сервер перезапущен — повторите отправку вручную".to_string(),
                     };
@@ -1012,5 +1013,58 @@ mod tests {
         );
         assert!(st.cache.needs_fresh_tail[1]);
         assert!(st.pending_live[1].is_empty());
+    }
+
+    #[test]
+    fn epoch_reset_wipes_ghost_cached_messages_and_outbox_u64_fields_serialize_as_strings() {
+        let mut st = ClientSyncState::new(NetCache::default());
+        st.cache.server_epoch = 100;
+        st.cache.needs_fresh_tail = [false; 3];
+        st.cache.last_applied_seq = [5, 0, 0];
+        st.cache.channels[0].push(mk_live(0, 5, 1, "ghost from old epoch"));
+        st.enqueue_outbox(0, "acked old".into(), 1000, 11)
+            .expect("enq 1");
+        st.on_chat_ack(11, 6, AckStatus::Ok, 0);
+        st.enqueue_outbox(0, "unacked pending".into(), 1000, 12)
+            .expect("enq 2");
+
+        let dec = st.on_welcome(
+            0,
+            200,
+            1,
+            0,
+            &[ChannelMeta {
+                channel_id: 0,
+                head_seq: 1,
+                slowmode_s: 0,
+            }],
+        );
+        assert!(dec.epoch_reset);
+        assert!(
+            st.cache.channels[0].is_empty(),
+            "old epoch cached messages must be wiped so ghosts cannot linger"
+        );
+        assert_eq!(st.cache.outbox.len(), 1);
+        assert_eq!(st.cache.outbox[0].client_msg_id, 12);
+        assert!(matches!(
+            st.cache.outbox[0].status,
+            OutboxStatus::Failed { .. }
+        ));
+
+        // Verify OutboxEntry u64 fields > 2^53 - 1 round-trip losslessly as JSON strings
+        let big_entry = OutboxEntry {
+            client_msg_id: 18_446_744_073_709_551_001,
+            channel_id: 0,
+            body: "hi".into(),
+            created_ts_ms: 1000,
+            server_epoch: 18_446_744_073_709_551_002,
+            acked_seq: Some(18_446_744_073_709_551_003),
+            status: OutboxStatus::Sending,
+        };
+        let json = serde_json::to_string(&big_entry).expect("ser");
+        assert!(json.contains("\"18446744073709551002\""));
+        assert!(json.contains("\"18446744073709551003\""));
+        let decoded: OutboxEntry = serde_json::from_str(&json).expect("de");
+        assert_eq!(decoded, big_entry);
     }
 }

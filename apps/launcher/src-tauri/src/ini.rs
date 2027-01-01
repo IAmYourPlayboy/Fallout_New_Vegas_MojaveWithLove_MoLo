@@ -588,6 +588,8 @@ pub fn restore_ini_backup_in_dir(
             if let Err(err) = set_file_readonly(&prefs_path, false) {
                 if let Some(ref prev) = prev_ini_bytes {
                     let _ = atomic_write_bytes(&ini_path, prev);
+                } else if bak_ini.is_file() {
+                    let _ = fs::remove_file(&ini_path);
                 }
                 if was_ini_readonly {
                     let _ = set_file_readonly(&ini_path, true);
@@ -599,6 +601,9 @@ pub fn restore_ini_backup_in_dir(
             if let Some(ref prev) = prev_ini_bytes {
                 let _ = set_file_readonly(&ini_path, false);
                 let _ = atomic_write_bytes(&ini_path, prev);
+            } else if bak_ini.is_file() {
+                let _ = set_file_readonly(&ini_path, false);
+                let _ = fs::remove_file(&ini_path);
             }
             if was_ini_readonly {
                 let _ = set_file_readonly(&ini_path, true);

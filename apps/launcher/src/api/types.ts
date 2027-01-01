@@ -182,8 +182,8 @@ export interface OutboxEntry {
   channel_id: number;
   body: string;
   created_ts_ms: number;
-  server_epoch: number;
-  acked_seq?: number | null;
+  server_epoch: string;
+  acked_seq?: string | null;
   status: OutboxStatus;
 }
 

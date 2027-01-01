@@ -96,7 +96,7 @@ export async function netRetryOutbox(clientMsgId: string): Promise<void> {
 
 export async function netLoadOlder(
   channelId: number,
-  beforeSeq: number,
+  beforeSeq: string,
 ): Promise<number> {
   return invoke<number>("net_load_older", { channelId, beforeSeq });
 }

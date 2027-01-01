@@ -261,10 +261,13 @@ export function CompanionsView({
                 <input
                   type="checkbox"
                   checked={onlyInGame}
+                  disabled={!isConnected || loadingPresence}
                   onChange={(e) => {
                     const next = e.target.checked;
                     setOnlyInGame(next);
-                    void onRefreshPresence(0, next);
+                    if (isConnected) {
+                      void onRefreshPresence(0, next);
+                    }
                   }}
                 />
                 <span>{RU.companions.onlyInGameLabel}</span>

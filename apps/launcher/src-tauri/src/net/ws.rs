@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use fastwebsockets::{Frame, Payload, WebSocket, WebSocketWrite};
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::header::{
     AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE, USER_AGENT,
 };
@@ -635,19 +635,23 @@ async fn send_http_request(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| parse_retry_after_with_jitter(Some(s)));
 
-    let collected = tokio::time::timeout(TOTAL_HANDSHAKE_TIMEOUT, resp.into_body().collect())
+    let limited = Limited::new(resp.into_body(), HTTP_RESPONSE_MAX_BYTES);
+    let collected = tokio::time::timeout(TOTAL_HANDSHAKE_TIMEOUT, limited.collect())
         .await
         .map_err(|_| {
             HttpClientError::Transport(TransportError::Connect("HTTP body read timeout".into()))
         })?
-        .map_err(|e| HttpClientError::Transport(TransportError::Connect(e.to_string())))?;
+        .map_err(|e| {
+            if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                HttpClientError::Decode("HTTP response exceeds 512 KiB".into())
+            } else {
+                HttpClientError::Transport(TransportError::Connect(e.to_string()))
+            }
+        })?;
 
     let bytes = collected.to_bytes();
-    if bytes.len() > HTTP_RESPONSE_MAX_BYTES {
-        return Err(HttpClientError::Decode(
-            "HTTP response exceeds 512 KiB".into(),
-        ));
-    }
 
     Ok((status, retry_after, bytes))
 }

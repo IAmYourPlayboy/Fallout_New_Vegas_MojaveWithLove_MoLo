@@ -52,12 +52,24 @@ fn sanitizer_enforces_url_bidi_control_zw_combining_and_limits() {
     assert!(sanitize_optional_location("discord.gg/abc").is_err());
     assert!(sanitize_optional_location(&"Л".repeat(49)).is_err());
 
-    assert!(sanitize_text(SanitizeKind::ChatBody, "Глянь https://example.com тут").is_ok());
+    assert!(sanitize_text(
+        SanitizeKind::ChatBody,
+        "Глянь https://www.example.com/path тут"
+    )
+    .is_ok());
+    assert!(sanitize_text(SanitizeKind::ChatBody, "https://spam.example").is_err());
     assert!(sanitize_text(
         SanitizeKind::ChatBody,
         "Две ссылки https://a.com и http://b.com"
     )
     .is_err());
+    assert!(sanitize_text(SanitizeKind::ChatBody, "текст https://a.com,https://b.com").is_err());
+    assert!(sanitize_text(
+        SanitizeKind::ChatBody,
+        "текст https://a.com\u{00A0}https://b.com"
+    )
+    .is_err());
+    assert!(sanitize_text(SanitizeKind::ChatBody, "текст https://a.com)www.b.com").is_err());
     assert!(sanitize_text(SanitizeKind::ChatBody, &"Ф".repeat(280)).is_ok());
     assert!(sanitize_text(SanitizeKind::ChatBody, &"Ф".repeat(281)).is_err());
     assert!(sanitize_text(SanitizeKind::ChatBody, &"😀".repeat(257)).is_err());

@@ -332,6 +332,7 @@ impl FosActivitySource {
             if guard.encoding_pref != pref {
                 guard.encoding_pref = pref;
                 guard.last_polled_at = None;
+                guard.last_changed_at = None;
             }
         }
     }

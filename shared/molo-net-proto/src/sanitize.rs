@@ -37,32 +37,67 @@ fn is_combining_mark(c: char) -> bool {
     )
 }
 
-fn count_urls(text: &str) -> usize {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let patterns: [&[u8]; 5] = [b"https://", b"http://", b"www.", b"t.me/", b"discord.gg/"];
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let mut matched_len = 0usize;
-        for pat in &patterns {
-            if bytes[i..].starts_with(pat) {
-                matched_len = pat.len();
-                break;
-            }
-        }
-        if matched_len > 0 {
-            count += 1;
-            // Advance past the URL token so "https://www.example.com" counts as 1 URL, not 2
-            i += matched_len;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-        } else {
-            i += 1;
+fn is_url_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            ',' | ';' | ')' | '(' | ']' | '[' | '>' | '<' | '"' | '\''
+        )
+}
+
+fn match_url_prefix(lower_rest: &str) -> Option<usize> {
+    const PATTERNS: [&str; 5] = ["https://", "http://", "www.", "t.me/", "discord.gg/"];
+    for pat in PATTERNS {
+        if lower_rest.starts_with(pat) {
+            return Some(pat.len());
         }
     }
-    count
+    None
+}
+
+fn scan_urls_and_strip(text: &str) -> (usize, String) {
+    let lower_ascii: String = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut count = 0usize;
+    let mut stripped = String::with_capacity(text.len());
+    let mut i = 0usize;
+
+    while i < text.len() {
+        let rest_lower = &lower_ascii[i..];
+        if let Some(mut pat_len) = match_url_prefix(rest_lower) {
+            count += 1;
+            // Treat "https://www.example.com" as 1 URL, not 2
+            if (rest_lower.starts_with("https://") || rest_lower.starts_with("http://"))
+                && rest_lower[pat_len..].starts_with("www.")
+            {
+                pat_len += 4;
+            }
+            let mut j = i + pat_len;
+            while j < text.len() {
+                let tail_lower = &lower_ascii[j..];
+                if tail_lower.starts_with("https://")
+                    || tail_lower.starts_with("http://")
+                    || tail_lower.starts_with("t.me/")
+                    || tail_lower.starts_with("discord.gg/")
+                {
+                    break;
+                }
+                let Some(ch) = text[j..].chars().next() else {
+                    break;
+                };
+                if is_url_delimiter(ch) {
+                    break;
+                }
+                j += ch.len_utf8();
+            }
+            i = j;
+        } else if let Some(ch) = text[i..].chars().next() {
+            stripped.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (count, stripped)
 }
 
 pub fn sanitize_text(kind: SanitizeKind, raw: &str) -> Result<String, ProtoError> {
@@ -151,8 +186,14 @@ pub fn sanitize_text(kind: SanitizeKind, raw: &str) -> Result<String, ProtoError
         return Err(ProtoError::Sanitize("text exceeds max UTF-8 byte limit"));
     }
 
-    if count_urls(trimmed) > max_urls {
+    let (url_count, stripped) = scan_urls_and_strip(trimmed);
+    if url_count > max_urls {
         return Err(ProtoError::Sanitize("URL count exceeds allowed limit"));
+    }
+    if matches!(kind, SanitizeKind::ChatBody) && url_count > 0 && stripped.trim().is_empty() {
+        return Err(ProtoError::Sanitize(
+            "chat body must contain text beyond a bare URL",
+        ));
     }
 
     Ok(trimmed.to_string())

@@ -518,6 +518,17 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
             body: "Привет @Курьер#ABCD, готов к вылазке?",
             gap_before: false,
           },
+          {
+            channel_id: 0,
+            seq: 11,
+            ts_ms: 1700000001000,
+            author_id: "9007199254740999",
+            author_tag: "BEEF",
+            edition: 1,
+            callsign: "Бун",
+            body: "А ты, @Курьер#FFFF, держи фланги!",
+            gap_before: false,
+          },
         ],
         [],
         [],
@@ -546,6 +557,8 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     expect(await screen.findByText("Добро пожаловать в Мохаве!")).toBeInTheDocument();
     const mentionBody = screen.getByText(/Привет @Курьер#ABCD/i);
     expect(mentionBody.closest("article")).toHaveClass("mention");
+    const wrongTagBody = screen.getByText(/А ты, @Курьер#FFFF/i);
+    expect(wrongTagBody.closest("article")).not.toHaveClass("mention");
 
     await user.click(screen.getByRole("button", { name: /Махнуть в ответ/i }));
     expect(mockNetSendSignal).toHaveBeenCalledWith("9007199254740999", 2, undefined);

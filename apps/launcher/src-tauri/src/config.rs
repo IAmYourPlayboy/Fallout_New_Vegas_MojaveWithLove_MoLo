@@ -165,17 +165,8 @@ pub fn validate_social_profile(
     let server_url = match input.server_url.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(url) => {
-            if url.len() > 256 {
-                return Err(MoLoError::Validation(
-                    "Адрес сервера не может превышать 256 символов.".to_string(),
-                ));
-            }
-            if !(url.starts_with("wss://") || url.starts_with("https://")) {
-                return Err(MoLoError::Validation(
-                    "Адрес сервера должен начинаться с wss:// или https://.".to_string(),
-                ));
-            }
-            Some(url.trim_end_matches('/').to_string())
+            let parsed = crate::net::ws::validate_server_url(url).map_err(MoLoError::Validation)?;
+            Some(parsed.canonical_url)
         }
     };
 

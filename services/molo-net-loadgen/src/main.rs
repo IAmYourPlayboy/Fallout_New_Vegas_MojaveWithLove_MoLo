@@ -680,6 +680,11 @@ async fn run_proving_ground(target_conns: usize) -> Result<(), String> {
     if expiry_before <= 0.0 {
         return Err("molo_cert_expiry_ts was not populated in /metrics".to_string());
     }
+    if online_metric < est_count as f64 {
+        return Err(format!(
+            "molo_online_total ({online_metric:.0}) < established ({est_count})"
+        ));
+    }
 
     // [3/6] Multi-channel chat broadcast integrity across channels 0, 1, 2 (0 holes, 0 dups)
     let mut expected_total_db_msgs = 0usize;
@@ -956,6 +961,9 @@ async fn run_proving_ground(target_conns: usize) -> Result<(), String> {
         "[4/6] Slow-reader eviction: {slow_evicted}/{SLOW_READER_COUNT} evicted ({} explicit 4408) | Signal DoS victim alive=true (rate_limited_acks={signal_rate_limited})",
         evicted_4408.load(Ordering::Relaxed)
     );
+    if signal_rate_limited == 0 {
+        return Err("Signal DoS burst triggered 0 Ack(RateLimited) replies".to_string());
+    }
     if slow_evicted < SLOW_READER_COUNT {
         return Err(format!(
             "only {slow_evicted}/{SLOW_READER_COUNT} slow-readers were evicted"

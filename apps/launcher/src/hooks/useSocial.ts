@@ -187,13 +187,16 @@ export function useSocial(
         return;
       }
       setChatError(null);
+      const isConnected = net.status.kind === "connected";
       setNet((prev) => {
         const nextUnread: [number, number, number] = [
           prev.unread_counts[0],
           prev.unread_counts[1],
           prev.unread_counts[2],
         ];
-        nextUnread[channelId] = 0;
+        if (!isConnected) {
+          nextUnread[channelId] = 0;
+        }
         return {
           ...prev,
           active_channel_id: channelId,
@@ -202,11 +205,13 @@ export function useSocial(
       });
       if (isTauriRuntime()) {
         await netSwitchChannel(channelId).catch(() => {});
-        await netMarkRead(channelId).catch(() => {});
+        if (!isConnected) {
+          await netMarkRead(channelId).catch(() => {});
+        }
         await syncNetSnapshot();
       }
     },
-    [syncNetSnapshot],
+    [net.status.kind, syncNetSnapshot],
   );
 
   const sendMessage = useCallback(
@@ -287,7 +292,7 @@ export function useSocial(
     setLoadingOlder(true);
     setChatError(null);
     try {
-      await netLoadOlder(ch, earliest);
+      await netLoadOlder(ch, String(earliest));
       await syncNetSnapshot();
     } catch (err) {
       setChatError(String(err));

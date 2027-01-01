@@ -459,6 +459,35 @@ fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
     map
 }
 
+fn parse_opt_query_u64(q: &HashMap<String, String>, key: &str) -> Result<Option<u64>, ()> {
+    match q.get(key) {
+        None => Ok(None),
+        Some(v) => v.parse::<u64>().map(Some).map_err(|_| ()),
+    }
+}
+
+fn parse_opt_query_u32(q: &HashMap<String, String>, key: &str) -> Result<Option<u32>, ()> {
+    match q.get(key) {
+        None => Ok(None),
+        Some(v) => v.parse::<u32>().map(Some).map_err(|_| ()),
+    }
+}
+
+fn parse_opt_query_usize(q: &HashMap<String, String>, key: &str) -> Result<Option<usize>, ()> {
+    match q.get(key) {
+        None => Ok(None),
+        Some(v) => v.parse::<usize>().map(Some).map_err(|_| ()),
+    }
+}
+
+fn parse_opt_query_bool(q: &HashMap<String, String>, key: &str) -> Result<bool, ()> {
+    match q.get(key).map(String::as_str) {
+        None | Some("0") | Some("false") => Ok(false),
+        Some("1") | Some("true") => Ok(true),
+        Some(_) => Err(()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteOutcome {
     Written,
@@ -950,7 +979,12 @@ async fn run_ws_session(
     let now_sec = shared.adjusted_now_sec();
     let claims = match shared.keyring.verify_token(&token, now_sec) {
         Ok(c) => c,
-        Err(ProtoError::TokenExpired) => {
+        Err(ProtoError::InvalidToken("unsupported token version" | "zero peer_id")) => {
+            send_close_with_timeout(&mut ws_write, CLOSE_BAD_PROTOCOL, None).await;
+            return;
+        }
+        Err(ProtoError::TokenExpired | ProtoError::InvalidToken(_)) => {
+            // Unknown kid (key rotated) or bad HMAC triggers client re-mint via 4401
             send_close_with_timeout(&mut ws_write, CLOSE_TOKEN_EXPIRED, None).await;
             return;
         }
@@ -1249,16 +1283,21 @@ async fn handle_http_request(
                 ));
             }
             let q = parse_query_params(query.as_deref());
-            let page = q
-                .get("page")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            let limit = q
-                .get("limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(30)
-                .clamp(1, 30);
-            let in_game = q.get("in_game").is_some_and(|v| v == "1" || v == "true");
+            let Ok(page_opt) = parse_opt_query_u32(&q, "page") else {
+                return Ok(status_response(StatusCode::BAD_REQUEST, "bad page", None));
+            };
+            let Ok(limit_opt) = parse_opt_query_usize(&q, "limit") else {
+                return Ok(status_response(StatusCode::BAD_REQUEST, "bad limit", None));
+            };
+            let Ok(in_game) = parse_opt_query_bool(&q, "in_game") else {
+                return Ok(status_response(
+                    StatusCode::BAD_REQUEST,
+                    "bad in_game",
+                    None,
+                ));
+            };
+            let page = page_opt.unwrap_or(0);
+            let limit = limit_opt.unwrap_or(30).clamp(1, 30);
             let json = shared.hub.query_presence_json(page, limit, in_game);
             Ok(json_response(StatusCode::OK, json))
         }
@@ -1284,12 +1323,16 @@ async fn handle_http_request(
                 return Ok(status_response(StatusCode::NOT_FOUND, "bad channel", None));
             };
             let q = parse_query_params(query.as_deref());
-            let after = q.get("after").and_then(|s| s.parse::<u64>().ok());
-            let before = q.get("before").and_then(|s| s.parse::<u64>().ok());
-            let limit = q
-                .get("limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(50);
+            let Ok(after) = parse_opt_query_u64(&q, "after") else {
+                return Ok(status_response(StatusCode::BAD_REQUEST, "bad after", None));
+            };
+            let Ok(before) = parse_opt_query_u64(&q, "before") else {
+                return Ok(status_response(StatusCode::BAD_REQUEST, "bad before", None));
+            };
+            let Ok(limit_opt) = parse_opt_query_usize(&q, "limit") else {
+                return Ok(status_response(StatusCode::BAD_REQUEST, "bad limit", None));
+            };
+            let limit = limit_opt.unwrap_or(50);
 
             match shared
                 .hub
@@ -1333,7 +1376,7 @@ pub async fn start_edge_server(cfg: EdgeConfig, hub: Arc<Hub>) -> Result<EdgeSer
     let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()
         .map_err(|e| format!("create rustls ticketer failed: {e}"))?;
     let mut tls_cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("tls versions failed: {e}"))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
@@ -1368,7 +1411,7 @@ pub async fn start_edge_server(cfg: EdgeConfig, hub: Arc<Hub>) -> Result<EdgeSer
 
     let shutdown = Arc::new(Notify::new());
 
-    // Zero-downtime TLS cert hot-swap background poller (mtime + Unix SIGHUP)
+    // Zero-downtime TLS cert hot-swap background poller (cert+key mtime + Unix SIGHUP)
     {
         let cert_path = cfg.cert_path.clone();
         let key_path = cfg.key_path.clone();
@@ -1376,8 +1419,13 @@ pub async fn start_edge_server(cfg: EdgeConfig, hub: Arc<Hub>) -> Result<EdgeSer
         let hub_c = Arc::clone(&hub);
         let shut_c = Arc::clone(&shutdown);
         let poll_iv = cfg.cert_poll_interval;
-        let mut last_mtime: Option<SystemTime> =
-            fs::metadata(&cert_path).and_then(|m| m.modified()).ok();
+        let read_mtimes = |cp: &Path, kp: &Path| -> (Option<SystemTime>, Option<SystemTime>) {
+            (
+                fs::metadata(cp).and_then(|m| m.modified()).ok(),
+                fs::metadata(kp).and_then(|m| m.modified()).ok(),
+            )
+        };
+        let mut last_mtimes = read_mtimes(&cert_path, &key_path);
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_iv);
@@ -1386,34 +1434,24 @@ pub async fn start_edge_server(cfg: EdgeConfig, hub: Arc<Hub>) -> Result<EdgeSer
             let mut sighup =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
             loop {
-                let should_reload = {
+                let candidate_mtimes: Option<(Option<SystemTime>, Option<SystemTime>)> = {
                     #[cfg(unix)]
                     {
                         if let Some(ref mut sig) = sighup {
                             tokio::select! {
                                 _ = shut_c.notified() => break,
                                 _ = ticker.tick() => {
-                                    let cur = fs::metadata(&cert_path).and_then(|m| m.modified()).ok();
-                                    if cur != last_mtime {
-                                        last_mtime = cur;
-                                        true
-                                    } else {
-                                        false
-                                    }
+                                    let cur = read_mtimes(&cert_path, &key_path);
+                                    if cur != last_mtimes { Some(cur) } else { None }
                                 }
-                                _ = sig.recv() => true,
+                                _ = sig.recv() => Some(read_mtimes(&cert_path, &key_path)),
                             }
                         } else {
                             tokio::select! {
                                 _ = shut_c.notified() => break,
                                 _ = ticker.tick() => {
-                                    let cur = fs::metadata(&cert_path).and_then(|m| m.modified()).ok();
-                                    if cur != last_mtime {
-                                        last_mtime = cur;
-                                        true
-                                    } else {
-                                        false
-                                    }
+                                    let cur = read_mtimes(&cert_path, &key_path);
+                                    if cur != last_mtimes { Some(cur) } else { None }
                                 }
                             }
                         }
@@ -1423,24 +1461,21 @@ pub async fn start_edge_server(cfg: EdgeConfig, hub: Arc<Hub>) -> Result<EdgeSer
                         tokio::select! {
                             _ = shut_c.notified() => break,
                             _ = ticker.tick() => {
-                                let cur = fs::metadata(&cert_path).and_then(|m| m.modified()).ok();
-                                if cur != last_mtime {
-                                    last_mtime = cur;
-                                    true
-                                } else {
-                                    false
-                                }
+                                let cur = read_mtimes(&cert_path, &key_path);
+                                if cur != last_mtimes { Some(cur) } else { None }
                             }
                         }
                     }
                 };
-                if should_reload {
+                if let Some(cur) = candidate_mtimes {
+                    // Only advance last_mtimes AFTER load_certified_key succeeds so split cert/key writes retry on next tick
                     if let Ok((new_ck, new_exp)) = load_certified_key(&cert_path, &key_path) {
                         swap_c.store(Arc::new(new_ck));
                         hub_c
                             .metrics
                             .cert_expiry_ts
                             .store(new_exp, Ordering::Relaxed);
+                        last_mtimes = cur;
                     }
                 }
             }
@@ -2133,6 +2168,79 @@ mod tests {
 
         let seqs = reader.await.expect("join");
         assert_eq!(seqs, (1..=12u64).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn malformed_rest_query_returns_400_and_unknown_kid_closes_with_4401() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cert_path, key_path, root_der) = write_test_cert(dir.path(), "q400");
+        let (vault, boot) = VaultHandle::open(&dir.path().join("q400.sqlite")).expect("open");
+        let vault = Arc::new(vault);
+        let hub = Hub::new(Arc::clone(&vault), boot);
+        let cfg = EdgeConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("addr"),
+            cert_path,
+            key_path,
+            keyring: KeyRing::new(2, vec![(2, [0x42u8; 32])]).expect("kr"),
+            max_conns: 50,
+            pow_difficulty: 18,
+            cert_poll_interval: Duration::from_secs(60),
+            now_unix_offset_sec: Arc::new(AtomicI64::new(0)),
+            new_conn_burst: 50.0,
+            trusted_proxy_cidr: None,
+        };
+        let srv = start_edge_server(cfg, Arc::clone(&hub))
+            .await
+            .expect("start");
+        let conn = make_tls_connector(&[root_der]);
+        let (_tok, tok_b64, _peer_id) = mint_via_rest(srv.listen_addr, &conn).await;
+
+        let (st_after, _) = https_request(
+            srv.listen_addr,
+            &conn,
+            &format!("GET /v1/channels/0/messages?after=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok_b64}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(st_after, 400);
+
+        let (st_pres, _) = https_request(
+            srv.listen_addr,
+            &conn,
+            &format!("GET /v1/presence?in_game=maybe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok_b64}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(st_pres, 400);
+
+        // Token minted with retired kid=1 must close with CLOSE_TOKEN_EXPIRED (4401)
+        let old_kr = KeyRing::new(1, vec![(1, [0x11u8; 32])]).expect("old kr");
+        let old_tok = old_kr
+            .mint_token(777, now_unix_sec() as u32, MAX_TOKEN_TTL_SEC)
+            .expect("mint");
+        let mut ws = connect_ws(srv.listen_addr, &conn).await;
+        let hello = ClientFrame::Hello {
+            proto_v: PROTO_VERSION,
+            token: old_tok,
+            callsign: "Курьер".into(),
+            edition: 1,
+            in_game: false,
+            allow_invites: false,
+            location: String::new(),
+            channel_id: 0,
+            last_applied_seq: 0,
+        }
+        .encode()
+        .expect("enc");
+        ws.write_frame(Frame::binary(Payload::Borrowed(&hello)))
+            .await
+            .expect("write");
+        ws.flush().await.expect("flush");
+        let fr = ws.read_frame().await.expect("read close");
+        assert_eq!(fr.opcode, OpCode::Close);
+        let code = u16::from_be_bytes([fr.payload[0], fr.payload[1]]);
+        assert_eq!(code, CLOSE_TOKEN_EXPIRED);
+
+        srv.shutdown.notify_waiters();
+        vault.shutdown_graceful().await;
     }
 
     #[allow(dead_code)]

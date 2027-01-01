@@ -264,6 +264,7 @@ pub struct NetActorConfig {
     pub sleep_tick_interval: Duration,
     pub ack_probe_min: Duration,
     pub ping_probe_min: Duration,
+    pub min_ping_interval: Duration,
 }
 
 impl NetActorConfig {
@@ -284,6 +285,7 @@ impl NetActorConfig {
             sleep_tick_interval: Duration::from_secs(5),
             ack_probe_min: Duration::from_secs(4),
             ping_probe_min: Duration::from_millis(1500),
+            min_ping_interval: Duration::from_millis(5200),
         }
     }
 }
@@ -491,7 +493,7 @@ fn full_jitter_backoff_ms(attempt: u32) -> u64 {
 
 struct NetActor {
     cfg: NetActorConfig,
-    tls_cfg: Arc<ClientConfig>,
+    tls_cfg: Option<Arc<ClientConfig>>,
     cmd_rx: mpsc::Receiver<NetCmd>,
     snapshot: Arc<RwLock<NetSnapshot>>,
     events: broadcast::Sender<NetEvent>,
@@ -539,23 +541,9 @@ impl NetActor {
             pow_cancel,
         };
 
-        let tls_cfg = build_client_tls_config(&cfg.extra_roots).unwrap_or_else(|_| {
-            // Fallback empty provider should never fail on Windows; keep safe default
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let verifier =
-                rustls_platform_verifier::Verifier::new().with_provider(Arc::clone(&provider));
-            Arc::new(
-                ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .ok()
-                    .map(|b| {
-                        b.dangerous()
-                            .with_custom_certificate_verifier(Arc::new(verifier))
-                            .with_no_client_auth()
-                    })
-                    .unwrap_or_else(|| unreachable!("safe default TLS versions always valid")),
-            )
-        });
+        let tls_cfg = build_client_tls_config(&cfg.extra_roots)
+            .or_else(|_| build_client_tls_config(&[]))
+            .ok();
 
         let link_up = Arc::new(Notify::new());
         let os_watcher = if cfg.enable_os_watch {
@@ -780,7 +768,15 @@ impl NetActor {
             self.in_game_total = 0;
             self.motd.clear();
             self.read_only = false;
+            self.min_client_ver = 0;
+            self.clock_offset_ms = 0;
             self.presence.clear();
+            self.presence_total = 0;
+            self.presence_in_game_total = 0;
+            self.pending_invites.clear();
+            self.invite_sender_cooldowns.clear();
+            self.last_notice = None;
+            self.last_remint_at = None;
         }
 
         if !self.profile.net_enabled || self.endpoint.is_none() {
@@ -1114,12 +1110,18 @@ impl NetActor {
             }
         }
 
+        let Some(tls_cfg) = self.tls_cfg.clone() else {
+            return Err(EnsureTokenErr::Transient(
+                "TLS configuration unavailable".to_string(),
+            ));
+        };
+
         self.set_status(NetStatus::SolvingPow);
         let ch_resp = match http_get_challenge(
             ep,
             self.cfg.dns_resolver.as_ref(),
             &self.stale_dns,
-            Arc::clone(&self.tls_cfg),
+            Arc::clone(&tls_cfg),
         )
         .await
         {
@@ -1162,14 +1164,11 @@ impl NetActor {
                         return Err(EnsureTokenErr::Shutdown);
                     };
                     if let Some(shutdown) = self.handle_offline_or_local_cmd(cmd) {
+                        self.cfg.pow_cancel.store(true, Ordering::Release);
                         if shutdown {
-                            self.cfg.pow_cancel.store(true, Ordering::Release);
                             return Err(EnsureTokenErr::Shutdown);
                         }
-                        if !self.is_online_configured() {
-                            self.cfg.pow_cancel.store(true, Ordering::Release);
-                            return Err(EnsureTokenErr::CancelledOrOffline);
-                        }
+                        return Err(EnsureTokenErr::CancelledOrOffline);
                     }
                 }
             }
@@ -1188,7 +1187,7 @@ impl NetActor {
             &mint_req,
             self.cfg.dns_resolver.as_ref(),
             &self.stale_dns,
-            Arc::clone(&self.tls_cfg),
+            Arc::clone(&tls_cfg),
         )
         .await
         {
@@ -1240,11 +1239,19 @@ impl NetActor {
         ep: &ParsedServerUrl,
         token_raw: [u8; TOKEN_RAW_LEN],
     ) -> SessionStop {
+        let Some(tls_cfg) = self.tls_cfg.clone() else {
+            return SessionStop::Closed {
+                code: None,
+                drain_range: None,
+                reason: "TLS configuration unavailable".to_string(),
+            };
+        };
+
         let ws = match connect_ws(
             ep,
             self.cfg.dns_resolver.as_ref(),
             &self.stale_dns,
-            Arc::clone(&self.tls_cfg),
+            Arc::clone(&tls_cfg),
         )
         .await
         {
@@ -1336,17 +1343,6 @@ impl NetActor {
             };
         }
 
-        let welcome = match ServerFrame::decode(welcome_frame.payload.as_ref()) {
-            Ok(w @ ServerFrame::Welcome { .. }) => w,
-            _ => {
-                return SessionStop::Closed {
-                    code: None,
-                    drain_range: None,
-                    reason: "invalid Welcome frame".to_string(),
-                };
-            }
-        };
-
         let (
             peer_id,
             server_epoch,
@@ -1361,8 +1357,8 @@ impl NetActor {
             min_client_ver,
             channel_meta,
             motd,
-        ) = match welcome {
-            ServerFrame::Welcome {
+        ) = match ServerFrame::decode(welcome_frame.payload.as_ref()) {
+            Ok(ServerFrame::Welcome {
                 peer_id,
                 server_epoch,
                 server_ts_ms,
@@ -1377,7 +1373,7 @@ impl NetActor {
                 channel_meta,
                 motd,
                 ..
-            } => (
+            }) => (
                 peer_id,
                 server_epoch,
                 server_ts_ms,
@@ -1392,7 +1388,13 @@ impl NetActor {
                 channel_meta,
                 motd,
             ),
-            _ => unreachable!(),
+            _ => {
+                return SessionStop::Closed {
+                    code: None,
+                    drain_range: None,
+                    reason: "invalid Welcome frame".to_string(),
+                };
+            }
         };
 
         // Atomically persist refreshed token if server issued one in Welcome
@@ -1467,6 +1469,7 @@ impl NetActor {
         let mut last_sleep_tick_sys = now_unix_ms_signed();
         let mut ewma_rtt_ms: f64 = 200.0;
         let mut active_ping: Option<(u32, Instant, Instant)> = None; // (nonce, sent_at, deadline)
+        let mut last_app_ping_sent_at: Option<Instant> = None;
         let mut ping_nonce: u32 = 1;
         let heartbeat_base = u64::from(heartbeat_s.max(5));
         let heartbeat_jitter = rand::thread_rng().gen_range(0..=5u64);
@@ -1860,7 +1863,7 @@ impl NetActor {
                                         HistoryQuery::Before { before_seq, limit: 50 },
                                         self.cfg.dns_resolver.as_ref(),
                                         &self.stale_dns,
-                                        Arc::clone(&self.tls_cfg),
+                                        Arc::clone(&tls_cfg),
                                     )
                                     .await;
                                     match res {
@@ -1892,7 +1895,7 @@ impl NetActor {
                                         in_game_only,
                                         self.cfg.dns_resolver.as_ref(),
                                         &self.stale_dns,
-                                        Arc::clone(&self.tls_cfg),
+                                        Arc::clone(&tls_cfg),
                                     )
                                     .await;
                                     match res {
@@ -2061,9 +2064,21 @@ impl NetActor {
                             last_sleep_tick_sys = cur_sys;
 
                             let drift = (sys_delta_ms - inst_delta_ms).abs();
-                            if (drift > 15_000 || inst_delta_ms > 20_000) && active_ping.is_none() {
+                            if (drift > 15_000 || inst_delta_ms > 20_000)
+                                && active_ping.is_none()
+                                && can_send_app_ping(last_app_ping_sent_at, self.cfg.min_ping_interval)
+                            {
                                 let probe_budget = self.adaptive_ping_probe_deadline(ewma_rtt_ms);
-                                if send_ping_probe(&mut ws_write, &mut ping_nonce, &mut active_ping, probe_budget).await.is_err() {
+                                if send_ping_probe(
+                                    &mut ws_write,
+                                    &mut ping_nonce,
+                                    &mut active_ping,
+                                    &mut last_app_ping_sent_at,
+                                    probe_budget,
+                                )
+                                .await
+                                .is_err()
+                                {
                                     return SessionStop::Closed {
                                         code: None,
                                         drain_range,
@@ -2073,7 +2088,7 @@ impl NetActor {
                             }
                         }
 
-                        // 7. Ack-blackhole probe (`max(4000ms, 4 * ewma_rtt)`)
+                        // 7. Ack-blackhole probe (`max(4000ms, 4 * ewma_rtt)`), respecting >= 5.2s server Ping cooldown
                         let ack_threshold = self.adaptive_ack_probe_threshold(ewma_rtt_ms);
                         let oldest_unacked = in_flight_chat_sent
                             .values()
@@ -2081,9 +2096,21 @@ impl NetActor {
                             .chain(in_flight_signals.values().map(|s| s.sent_at))
                             .min();
                         if let Some(oldest) = oldest_unacked {
-                            if oldest.elapsed() >= ack_threshold && active_ping.is_none() {
+                            if oldest.elapsed() >= ack_threshold
+                                && active_ping.is_none()
+                                && can_send_app_ping(last_app_ping_sent_at, self.cfg.min_ping_interval)
+                            {
                                 let probe_budget = self.adaptive_ping_probe_deadline(ewma_rtt_ms);
-                                if send_ping_probe(&mut ws_write, &mut ping_nonce, &mut active_ping, probe_budget).await.is_err() {
+                                if send_ping_probe(
+                                    &mut ws_write,
+                                    &mut ping_nonce,
+                                    &mut active_ping,
+                                    &mut last_app_ping_sent_at,
+                                    probe_budget,
+                                )
+                                .await
+                                .is_err()
+                                {
                                     return SessionStop::Closed {
                                         code: None,
                                         drain_range,
@@ -2096,7 +2123,16 @@ impl NetActor {
                         // 8. Normal keepalive Ping (`35 +/- 5s` from `last_rx` + 10s timeout)
                         if last_rx.elapsed() >= heartbeat_interval
                             && active_ping.is_none()
-                            && send_ping_probe(&mut ws_write, &mut ping_nonce, &mut active_ping, KEEPALIVE_PONG_TIMEOUT).await.is_err()
+                            && can_send_app_ping(last_app_ping_sent_at, self.cfg.min_ping_interval)
+                            && send_ping_probe(
+                                &mut ws_write,
+                                &mut ping_nonce,
+                                &mut active_ping,
+                                &mut last_app_ping_sent_at,
+                                KEEPALIVE_PONG_TIMEOUT,
+                            )
+                            .await
+                            .is_err()
                         {
                             return SessionStop::Closed {
                                 code: None,
@@ -2179,10 +2215,12 @@ impl NetActor {
         let Some(tok) = self.session.as_ref().map(|s| s.token_b64.clone()) else {
             return;
         };
+        let Some(tls_cfg) = self.tls_cfg.clone() else {
+            return;
+        };
         let ep = ep.clone();
         let dns = Arc::clone(&self.cfg.dns_resolver);
         let stale = Arc::clone(&self.stale_dns);
-        let tls_cfg = Arc::clone(&self.tls_cfg);
         let (query, is_fresh) = match mode {
             HistoryFetchMode::FreshTail => (HistoryQuery::FreshTail { limit: 50 }, true),
             HistoryFetchMode::After(after_seq) => (
@@ -2247,10 +2285,15 @@ enum EnsureTokenErr {
     Transient(String),
 }
 
+fn can_send_app_ping(last_sent: Option<Instant>, min_interval: Duration) -> bool {
+    last_sent.is_none_or(|t| t.elapsed() >= min_interval)
+}
+
 async fn send_ping_probe<W: tokio::io::AsyncWrite + Unpin>(
     ws_write: &mut fastwebsockets::WebSocketWrite<W>,
     ping_nonce: &mut u32,
     active_ping: &mut Option<(u32, Instant, Instant)>,
+    last_app_ping_sent_at: &mut Option<Instant>,
     budget: Duration,
 ) -> Result<(), fastwebsockets::WebSocketError> {
     let nonce = *ping_nonce;
@@ -2260,6 +2303,7 @@ async fn send_ping_probe<W: tokio::io::AsyncWrite + Unpin>(
         .map_err(|_| fastwebsockets::WebSocketError::InvalidValue)?;
     write_ws_binary_and_flush(ws_write, &raw).await?;
     let now = Instant::now();
+    *last_app_ping_sent_at = Some(now);
     *active_ping = Some((nonce, now, now + budget));
     Ok(())
 }
@@ -2389,6 +2433,7 @@ mod tests {
             sleep_tick_interval: Duration::from_secs(5),
             ack_probe_min: Duration::from_secs(4),
             ping_probe_min: Duration::from_millis(1500),
+            min_ping_interval: Duration::from_millis(5200),
         });
 
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2745,6 +2790,7 @@ mod tests {
             sleep_tick_interval: Duration::from_secs(5),
             ack_probe_min: Duration::from_millis(250),
             ping_probe_min: Duration::from_millis(200),
+            min_ping_interval: Duration::from_millis(200),
         });
 
         // Wait until Connected
@@ -2851,6 +2897,7 @@ mod tests {
             sleep_tick_interval: Duration::from_secs(5),
             ack_probe_min: Duration::from_secs(4),
             ping_probe_min: Duration::from_millis(1500),
+            min_ping_interval: Duration::from_millis(5200),
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2910,6 +2957,20 @@ mod tests {
         assert!(matches!(
             r2,
             LiveApplyOutcome::Applied { ref visible_messages, .. } if visible_messages.len() == 1
+        ));
+    }
+
+    #[test]
+    fn min_ping_interval_prevents_4429_burst_pings() {
+        let now = Instant::now();
+        assert!(can_send_app_ping(None, Duration::from_millis(5200)));
+        assert!(
+            !can_send_app_ping(Some(now), Duration::from_millis(5200)),
+            "second app Ping within 5.2s must be suppressed to avoid server Close(4429)"
+        );
+        assert!(can_send_app_ping(
+            now.checked_sub(Duration::from_millis(5300)),
+            Duration::from_millis(5200)
         ));
     }
 }

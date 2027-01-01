@@ -446,11 +446,31 @@ fn execute_vault_cmd(
     }
 }
 
+fn is_storage_fatal_sqlite_err(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, _) => matches!(
+            ffi.code,
+            rusqlite::ErrorCode::DiskFull
+                | rusqlite::ErrorCode::SystemIoFailure
+                | rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::CannotOpen
+                | rusqlite::ErrorCode::DatabaseCorrupt
+                | rusqlite::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create vault dir failed: {e}"))?;
+    }
+    Ok(())
+}
+
 impl VaultHandle {
     pub fn open(db_path: &Path) -> Result<(Self, VaultBootstrapState), String> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create vault dir failed: {e}"))?;
-        }
+        ensure_parent_dir(db_path)?;
         let writer_conn =
             Connection::open(db_path).map_err(|e| format!("open writer sqlite failed: {e}"))?;
         init_schema_and_pragmas(&writer_conn)?;
@@ -505,11 +525,14 @@ impl VaultHandle {
                             break;
                         }
                         Ok(false) => {}
-                        Err(_) => {
+                        Err(e) if is_storage_fatal_sqlite_err(&e) => {
                             hit_enospc = true;
                             deg_bg.store(true, Ordering::Release);
                             notify_bg.notify_waiters();
                             break;
+                        }
+                        Err(_) => {
+                            // Non-storage SQLite error (e.g. constraint/busy) must not latch permanent ENOSPC
                         }
                     }
                 }
@@ -995,5 +1018,10 @@ mod tests {
         assert_eq!(boot2.server_epoch, boot1.server_epoch.wrapping_add(1));
         assert_eq!(boot2.initial_head_seq[0], 10_000);
         v2.shutdown_graceful().await;
+    }
+
+    #[test]
+    fn ensure_parent_dir_handles_bare_filename() {
+        assert!(ensure_parent_dir(Path::new("molo-chat.sqlite")).is_ok());
     }
 }

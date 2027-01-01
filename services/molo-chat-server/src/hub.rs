@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -365,11 +365,22 @@ impl DedupRing {
         while self.map.len() >= MAX_DEDUP_ENTRIES {
             if let Some(old_key) = self.order.pop_front() {
                 self.map.remove(&old_key);
+                if let Some(old_pq) = self.per_peer.get_mut(&old_key.0) {
+                    if let Some(pos) = old_pq.iter().position(|&id| id == old_key.1) {
+                        old_pq.remove(pos);
+                    }
+                    if old_pq.is_empty() {
+                        self.per_peer.remove(&old_key.0);
+                    }
+                }
             } else {
                 break;
             }
         }
-        pq.push_back(client_msg_id);
+        self.per_peer
+            .entry(peer_id)
+            .or_default()
+            .push_back(client_msg_id);
         self.order.push_back(key);
         self.map.insert(key, (seq, ts_ms));
     }
@@ -405,11 +416,13 @@ struct PeerChatRate {
 struct PeerActivityRate {
     switch_bucket: TokenBucket,
     profile_bucket: TokenBucket,
+    last_active: Instant,
 }
 
 struct PeerSignalRate {
     global_bucket: TokenBucket,
     per_target: HashMap<u64, Instant>,
+    last_active: Instant,
 }
 
 struct SecurityState {
@@ -456,6 +469,8 @@ impl Default for PresenceCache {
 
 pub struct HubMetrics {
     pub active_conns: AtomicU64,
+    pub online_count: AtomicU32,
+    pub in_game_count: AtomicU32,
     pub cert_expiry_ts: AtomicI64,
     lock_wait_buckets: [AtomicU64; 6],
     lock_wait_sum_us: AtomicU64,
@@ -466,6 +481,8 @@ impl Default for HubMetrics {
     fn default() -> Self {
         Self {
             active_conns: AtomicU64::new(0),
+            online_count: AtomicU32::new(0),
+            in_game_count: AtomicU32::new(0),
             cert_expiry_ts: AtomicI64::new(0),
             lock_wait_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             lock_wait_sum_us: AtomicU64::new(0),
@@ -514,7 +531,19 @@ impl Drop for SessionGuard {
                 .get(&self.peer_id)
                 .is_some_and(|e| e.session_id == self.session_id)
             {
-                peers.remove(&self.peer_id);
+                if let Some(removed) = peers.remove(&self.peer_id) {
+                    self.hub
+                        .metrics
+                        .online_count
+                        .store(peers.len() as u32, Ordering::Relaxed);
+                    if removed.in_game {
+                        let in_game_cnt = peers.values().filter(|p| p.in_game).count() as u32;
+                        self.hub
+                            .metrics
+                            .in_game_count
+                            .store(in_game_cnt, Ordering::Relaxed);
+                    }
+                }
             }
         }
         if let Ok(mut sec) = self.hub.security.lock() {
@@ -620,7 +649,10 @@ impl Hub {
                 activity_rates: HashMap::new(),
                 signal_rates: HashMap::new(),
                 motd: boot.motd,
-                min_client_ver: 300,
+                min_client_ver: std::env::var("MOLO_MIN_CLIENT_VER")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(300),
             }),
             presence_cache: ArcSwap::from_pointee(PresenceCache::default()),
             max_established_per_ip,
@@ -813,6 +845,10 @@ impl Hub {
             }
             let online = peers.len() as u32;
             let in_game_cnt = peers.values().filter(|p| p.in_game).count() as u32;
+            self.metrics.online_count.store(online, Ordering::Relaxed);
+            self.metrics
+                .in_game_count
+                .store(in_game_cnt, Ordering::Relaxed);
             (online, in_game_cnt)
         };
 
@@ -900,8 +936,9 @@ impl Hub {
             bcast.channels[usize::from(channel_id)].effective_slowmode(now_inst)
         };
 
-        // Per-peer rate limit (burst 5, 1/2s + slowmode + 8B text-hash 15s repeat guard)
-        let body_hash = hash_u64(&body);
+        // Per-peer rate limit (burst 5, 1/2s + slowmode + 8B normalized text-hash 15s repeat guard)
+        let normalized_for_repeat = normalize_for_dedup(&body);
+        let body_hash = hash_u64(&normalized_for_repeat);
         {
             let Ok(mut sec) = self.security.lock() else {
                 return mk_ack(AckStatus::Rejected, 0, now_unix_ms());
@@ -1098,7 +1135,12 @@ impl Hub {
                 if sec.activity_rates.len() >= MAX_RATE_MAP_CAP
                     && !sec.activity_rates.contains_key(&peer_id)
                 {
-                    sec.activity_rates.clear();
+                    sec.activity_rates.retain(|_, r| {
+                        now_inst.saturating_duration_since(r.last_active) < Duration::from_secs(60)
+                    });
+                    if sec.activity_rates.len() >= MAX_RATE_MAP_CAP {
+                        return mk_ack(AckStatus::RateLimited, 0);
+                    }
                 }
                 let rate = sec
                     .activity_rates
@@ -1106,7 +1148,9 @@ impl Hub {
                     .or_insert_with(|| PeerActivityRate {
                         switch_bucket: TokenBucket::new(6.0, 1.0),
                         profile_bucket: TokenBucket::new(2.0, 1.0 / 3.0),
+                        last_active: now_inst,
                     });
+                rate.last_active = now_inst;
                 if !rate.switch_bucket.take(now_inst) {
                     return mk_ack(AckStatus::RateLimited, 0);
                 }
@@ -1133,7 +1177,12 @@ impl Hub {
             if sec.activity_rates.len() >= MAX_RATE_MAP_CAP
                 && !sec.activity_rates.contains_key(&peer_id)
             {
-                sec.activity_rates.clear();
+                sec.activity_rates.retain(|_, r| {
+                    now_inst.saturating_duration_since(r.last_active) < Duration::from_secs(60)
+                });
+                if sec.activity_rates.len() >= MAX_RATE_MAP_CAP {
+                    return mk_ack(AckStatus::RateLimited, 0);
+                }
             }
             let rate = sec
                 .activity_rates
@@ -1141,7 +1190,9 @@ impl Hub {
                 .or_insert_with(|| PeerActivityRate {
                     switch_bucket: TokenBucket::new(6.0, 1.0),
                     profile_bucket: TokenBucket::new(2.0, 1.0 / 3.0),
+                    last_active: now_inst,
                 });
+            rate.last_active = now_inst;
             if !rate.profile_bucket.take(now_inst) {
                 return mk_ack(AckStatus::RateLimited, 0);
             }
@@ -1151,14 +1202,22 @@ impl Hub {
             let Ok(mut peers) = self.peers.lock() else {
                 return mk_ack(AckStatus::Rejected, 0);
             };
+            let mut in_game_changed = false;
             if let Some(cur) = peers.get_mut(&peer_id) {
                 if cur.session_id == session_id {
+                    in_game_changed = cur.in_game != in_game;
                     cur.callsign = callsign;
                     cur.edition = edition;
                     cur.in_game = in_game;
                     cur.allow_invites = allow_invites;
                     cur.location = location;
                 }
+            }
+            if in_game_changed {
+                let in_game_cnt = peers.values().filter(|p| p.in_game).count() as u32;
+                self.metrics
+                    .in_game_count
+                    .store(in_game_cnt, Ordering::Relaxed);
             }
         }
 
@@ -1207,7 +1266,12 @@ impl Hub {
             if sec.signal_rates.len() >= MAX_RATE_MAP_CAP
                 && !sec.signal_rates.contains_key(&sender_peer_id)
             {
-                sec.signal_rates.clear();
+                sec.signal_rates.retain(|_, r| {
+                    now_inst.saturating_duration_since(r.last_active) < Duration::from_secs(60)
+                });
+                if sec.signal_rates.len() >= MAX_RATE_MAP_CAP {
+                    return mk_ack(AckStatus::RateLimited);
+                }
             }
             let rate = sec
                 .signal_rates
@@ -1215,7 +1279,9 @@ impl Hub {
                 .or_insert_with(|| PeerSignalRate {
                     global_bucket: TokenBucket::new(2.0, 0.1),
                     per_target: HashMap::new(),
+                    last_active: now_inst,
                 });
+            rate.last_active = now_inst;
             rate.per_target.retain(|_, &mut t| {
                 now_inst.saturating_duration_since(t) < Duration::from_secs(10)
             });
@@ -1562,25 +1628,52 @@ impl Hub {
                         );
                     }
                 }
-                let _ = self.vault.tx.try_send(VaultCmd::PutRevocation {
-                    peer_id,
-                    expires_at: exp,
-                });
-                AdminResp {
-                    ok: true,
-                    message: format!("revoked peer {peer_id}"),
+                let persisted = self
+                    .vault
+                    .tx
+                    .try_send(VaultCmd::PutRevocation {
+                        peer_id,
+                        expires_at: exp,
+                    })
+                    .is_ok();
+                if persisted {
+                    AdminResp {
+                        ok: true,
+                        message: format!("revoked peer {peer_id}"),
+                    }
+                } else {
+                    AdminResp {
+                        ok: false,
+                        message: format!(
+                            "revoked peer {peer_id} in RAM only (vault queue full/degraded)"
+                        ),
+                    }
                 }
             }
             AdminCmd::Ban { cidr, hours } => {
-                let Ok(net) = cidr.parse::<IpNet>() else {
+                let Ok(parsed_net) = cidr.parse::<IpNet>() else {
                     return AdminResp {
                         ok: false,
                         message: format!("invalid CIDR: {cidr}"),
                     };
                 };
-                let exp = now_unix_sec().saturating_add(hours.clamp(1, 24) * 3600);
+                // Canonicalize IPv4-mapped IPv6 CIDRs (e.g. ::ffff:10.0.0.0/120 -> 10.0.0.0/24)
+                let net = match parsed_net {
+                    IpNet::V6(v6) => match v6.addr().to_ipv4_mapped() {
+                        Some(v4_addr) if v6.prefix_len() >= 96 => {
+                            ipnet::Ipv4Net::new(v4_addr, v6.prefix_len() - 96)
+                                .map(IpNet::V4)
+                                .unwrap_or(IpNet::V6(v6))
+                        }
+                        _ => IpNet::V6(v6),
+                    },
+                    IpNet::V4(v4) => IpNet::V4(v4),
+                };
+                let canonical_cidr = net.to_string();
+                let clamped_hours = hours.clamp(1, 24);
+                let exp = now_unix_sec().saturating_add(clamped_hours * 3600);
                 if let Ok(mut sec) = self.security.lock() {
-                    sec.ip_bans.insert(cidr.clone(), (net, exp));
+                    sec.ip_bans.insert(canonical_cidr.clone(), (net, exp));
                 }
                 if let Ok(peers) = self.peers.lock() {
                     for p in peers.values() {
@@ -1593,26 +1686,47 @@ impl Hub {
                         }
                     }
                 }
-                let _ = self.vault.tx.try_send(VaultCmd::PutIpBan {
-                    cidr: cidr.clone(),
-                    expires_at: exp,
-                });
-                AdminResp {
-                    ok: true,
-                    message: format!("banned {cidr} for {hours}h"),
+                let persisted = self
+                    .vault
+                    .tx
+                    .try_send(VaultCmd::PutIpBan {
+                        cidr: canonical_cidr.clone(),
+                        expires_at: exp,
+                    })
+                    .is_ok();
+                if persisted {
+                    AdminResp {
+                        ok: true,
+                        message: format!("banned {canonical_cidr} for {clamped_hours}h"),
+                    }
+                } else {
+                    AdminResp {
+                        ok: false,
+                        message: format!(
+                            "banned {canonical_cidr} for {clamped_hours}h in RAM only (vault queue full/degraded)"
+                        ),
+                    }
                 }
             }
             AdminCmd::Unban { cidr } => {
                 if let Ok(mut sec) = self.security.lock() {
                     sec.ip_bans.remove(&cidr);
                 }
-                let _ = self
+                let persisted = self
                     .vault
                     .tx
-                    .try_send(VaultCmd::DeleteIpBan { cidr: cidr.clone() });
-                AdminResp {
-                    ok: true,
-                    message: format!("unbanned {cidr}"),
+                    .try_send(VaultCmd::DeleteIpBan { cidr: cidr.clone() })
+                    .is_ok();
+                if persisted {
+                    AdminResp {
+                        ok: true,
+                        message: format!("unbanned {cidr}"),
+                    }
+                } else {
+                    AdminResp {
+                        ok: false,
+                        message: format!("unbanned {cidr} in RAM only (vault queue full/degraded)"),
+                    }
                 }
             }
             AdminCmd::Mute { peer_id, minutes } => {
@@ -1620,23 +1734,50 @@ impl Hub {
                     if let Ok(mut sec) = self.security.lock() {
                         sec.mutes.remove(&peer_id);
                     }
-                    let _ = self.vault.tx.try_send(VaultCmd::DeleteMute { peer_id });
-                    AdminResp {
-                        ok: true,
-                        message: format!("unmuted peer {peer_id}"),
+                    let persisted = self
+                        .vault
+                        .tx
+                        .try_send(VaultCmd::DeleteMute { peer_id })
+                        .is_ok();
+                    if persisted {
+                        AdminResp {
+                            ok: true,
+                            message: format!("unmuted peer {peer_id}"),
+                        }
+                    } else {
+                        AdminResp {
+                            ok: false,
+                            message: format!(
+                                "unmuted peer {peer_id} in RAM only (vault queue full/degraded)"
+                            ),
+                        }
                     }
                 } else {
-                    let exp = now_unix_sec().saturating_add(minutes.min(60 * 24 * 30) * 60);
+                    let clamped_min = minutes.min(60 * 24 * 30);
+                    let exp = now_unix_sec().saturating_add(clamped_min * 60);
                     if let Ok(mut sec) = self.security.lock() {
                         sec.mutes.insert(peer_id, exp);
                     }
-                    let _ = self.vault.tx.try_send(VaultCmd::PutMute {
-                        peer_id,
-                        expires_at: exp,
-                    });
-                    AdminResp {
-                        ok: true,
-                        message: format!("muted peer {peer_id} for {minutes}m"),
+                    let persisted = self
+                        .vault
+                        .tx
+                        .try_send(VaultCmd::PutMute {
+                            peer_id,
+                            expires_at: exp,
+                        })
+                        .is_ok();
+                    if persisted {
+                        AdminResp {
+                            ok: true,
+                            message: format!("muted peer {peer_id} for {clamped_min}m"),
+                        }
+                    } else {
+                        AdminResp {
+                            ok: false,
+                            message: format!(
+                                "muted peer {peer_id} for {clamped_min}m in RAM only (vault queue full/degraded)"
+                            ),
+                        }
                     }
                 }
             }
@@ -1653,13 +1794,26 @@ impl Hub {
                 if let Ok(mut bcast) = self.lock_broadcast() {
                     bcast.channels[usize::from(channel_id)].admin_slowmode_s = seconds;
                 }
-                let _ = self.vault.tx.try_send(VaultCmd::PutMeta {
-                    key: format!("slowmode_ch_{channel_id}"),
-                    val: seconds.to_string(),
-                });
-                AdminResp {
-                    ok: true,
-                    message: format!("channel {channel_id} slowmode={seconds}s"),
+                let persisted = self
+                    .vault
+                    .tx
+                    .try_send(VaultCmd::PutMeta {
+                        key: format!("slowmode_ch_{channel_id}"),
+                        val: seconds.to_string(),
+                    })
+                    .is_ok();
+                if persisted {
+                    AdminResp {
+                        ok: true,
+                        message: format!("channel {channel_id} slowmode={seconds}s"),
+                    }
+                } else {
+                    AdminResp {
+                        ok: false,
+                        message: format!(
+                            "channel {channel_id} slowmode={seconds}s in RAM only (vault queue full/degraded)"
+                        ),
+                    }
                 }
             }
             AdminCmd::Motd { text } => {
@@ -1679,28 +1833,38 @@ impl Hub {
                 if let Ok(mut sec) = self.security.lock() {
                     sec.motd = sanitized.clone();
                 }
-                let _ = self.vault.tx.try_send(VaultCmd::PutMeta {
-                    key: "motd".to_string(),
-                    val: sanitized,
-                });
-                AdminResp {
-                    ok: true,
-                    message: "motd updated".to_string(),
+                let persisted = self
+                    .vault
+                    .tx
+                    .try_send(VaultCmd::PutMeta {
+                        key: "motd".to_string(),
+                        val: sanitized,
+                    })
+                    .is_ok();
+                if persisted {
+                    AdminResp {
+                        ok: true,
+                        message: "motd updated".to_string(),
+                    }
+                } else {
+                    AdminResp {
+                        ok: false,
+                        message: "motd updated in RAM only (vault queue full/degraded)".to_string(),
+                    }
                 }
             }
         }
     }
 
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
-        let cache = self.presence_cache.load();
         let mut buckets = [0u64; 6];
         for (i, b) in buckets.iter_mut().enumerate() {
             *b = self.metrics.lock_wait_buckets[i].load(Ordering::Relaxed);
         }
         MetricsSnapshot {
             active_conns: self.metrics.active_conns.load(Ordering::Relaxed),
-            online_total: cache.online_total,
-            in_game_total: cache.in_game_total,
+            online_total: self.metrics.online_count.load(Ordering::Relaxed),
+            in_game_total: self.metrics.in_game_count.load(Ordering::Relaxed),
             degraded_enospc: self.vault.degraded_enospc.load(Ordering::Acquire),
             draining: self.is_draining(),
             writer_alive: self.vault.writer_alive.load(Ordering::Acquire),
@@ -1965,10 +2129,19 @@ mod tests {
         assert!(!after_head.gap_dropped);
         assert!(after_head.items.is_empty());
 
-        let before3 = hub
+        // Wait briefly for the async SQLite writer thread to commit seq 1..=3 before querying ?before=3
+        let mut before3 = hub
             .query_channel_messages(0, None, Some(3), 50)
             .await
             .expect("before3");
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while before3.items.len() < 2 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            before3 = hub
+                .query_channel_messages(0, None, Some(3), 50)
+                .await
+                .expect("before3");
+        }
         assert_eq!(before3.items.len(), 2);
         assert_eq!(before3.items[0].seq, 1);
 
@@ -2059,6 +2232,84 @@ mod tests {
 
         health_shut.notify_waiters();
         drop(sub);
+        vault.shutdown_graceful().await;
+    }
+
+    #[tokio::test]
+    async fn review_fixes_live_online_metrics_dedup_eviction_cidr_and_normalized_repeat() {
+        // DedupRing cleans per_peer when global queue evicts oldest entries
+        let mut ring = DedupRing::new();
+        for peer in 1..=(MAX_DEDUP_ENTRIES as u64 + 2) {
+            ring.insert(peer, 1, peer, 100);
+        }
+        assert!(ring.get(1, 1).is_none());
+        assert!(ring.get(2, 1).is_none());
+        assert!(!ring.per_peer.contains_key(&1));
+        assert!(!ring.per_peer.contains_key(&2));
+        assert_eq!(ring.map.len(), MAX_DEDUP_ENTRIES);
+
+        // Live online/in_game metrics reflect subscribe immediately (without refresh_presence_cache)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vault, boot) = VaultHandle::open(&dir.path().join("rev.sqlite")).expect("open");
+        let vault = Arc::new(vault);
+        let hub = Hub::new(Arc::clone(&vault), boot);
+        let ip: IpAddr = "10.0.0.7".parse().expect("ip");
+        let sub = hub
+            .subscribe(
+                501,
+                ip,
+                "Курьер".into(),
+                1,
+                true,
+                true,
+                "Стрип".into(),
+                0,
+                0,
+                None,
+            )
+            .expect("sub");
+
+        let snap = hub.metrics_snapshot();
+        assert_eq!(
+            snap.online_total, 1,
+            "live online_total must be 1 before refresh_presence_cache"
+        );
+        assert_eq!(
+            snap.in_game_total, 1,
+            "live in_game_total must be 1 before refresh_presence_cache"
+        );
+
+        // Normalized 15s repeat filter catches case/whitespace duplicates
+        assert!(matches!(
+            hub.handle_send_msg(sub.ctrl.session_id, 501, 0, 1, "Привет,   Мохаве!"),
+            ServerFrame::Ack {
+                status: AckStatus::Ok,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hub.handle_send_msg(sub.ctrl.session_id, 501, 0, 2, "привет, мохаве!"),
+            ServerFrame::Ack {
+                status: AckStatus::RateLimited,
+                ..
+            }
+        ));
+
+        // IPv4-mapped IPv6 CIDR canonicalizes to IPv4 CIDR and clamps hours to 24h in response
+        let ban_resp = hub.apply_admin_cmd(AdminCmd::Ban {
+            cidr: "::ffff:10.0.0.0/120".into(),
+            hours: 999,
+        });
+        assert!(ban_resp.ok);
+        assert!(ban_resp.message.contains("10.0.0.0/24"));
+        assert!(ban_resp.message.contains("24h"));
+        assert!(hub.is_ip_banned(ip));
+
+        drop(sub);
+        let snap_after = hub.metrics_snapshot();
+        assert_eq!(snap_after.online_total, 0);
+        assert_eq!(snap_after.in_game_total, 0);
+
         vault.shutdown_graceful().await;
     }
 }

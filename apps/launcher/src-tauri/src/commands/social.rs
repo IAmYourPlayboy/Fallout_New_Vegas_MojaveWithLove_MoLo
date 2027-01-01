@@ -39,6 +39,9 @@ pub async fn save_social_profile(
     state
         .fos_source
         .set_encoding_pref(validated.fos_encoding.clone());
+    if state.in_game.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = state.fos_source.refresh_if_due(true).await;
+    }
     if let Some(net) = state.net.get() {
         net.update_profile(validated.clone()).await;
     }
@@ -99,14 +102,15 @@ pub async fn net_retry_outbox(
 #[tauri::command]
 pub async fn net_load_older(
     channel_id: u16,
-    before_seq: u64,
+    before_seq: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    let seq = parse_u64_id(&before_seq, "before_seq")?;
     let net = state
         .net
         .get()
         .ok_or_else(|| "Сетевой модуль ещё не инициализирован.".to_string())?;
-    net.load_older_history(channel_id, before_seq).await
+    net.load_older_history(channel_id, seq).await
 }
 
 #[tauri::command]

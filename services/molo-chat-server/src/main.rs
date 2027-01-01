@@ -145,6 +145,9 @@ fn load_keyring_from_env() -> Result<KeyRing, String> {
     }
 
     // Ephemeral dev key when no key file/env is specified
+    eprintln!(
+        "WARN: MOLO_TOKEN_KEYS_FILE / MOLO_TOKEN_KEY_HEX not set — using ephemeral token key (all client tokens will invalidate on restart)"
+    );
     let secret: [u8; 32] = rand::random();
     KeyRing::new(1, vec![(1, secret)]).map_err(|e| e.to_string())
 }
@@ -182,7 +185,7 @@ pub mod unix_ctl {
     const MAX_CTL_BYTES: usize = 4096;
 
     pub fn bind_admin_socket(path: &Path) -> Result<UnixListener, String> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create admin sock dir failed: {e}"))?;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
