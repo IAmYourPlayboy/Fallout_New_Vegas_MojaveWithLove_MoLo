@@ -2,9 +2,11 @@ pub mod commands;
 pub mod config;
 pub mod discovery;
 pub mod error;
+pub mod fos;
 pub mod ini;
 pub mod ipc;
 pub mod launcher;
+pub mod net;
 pub mod profiles;
 pub mod state;
 
