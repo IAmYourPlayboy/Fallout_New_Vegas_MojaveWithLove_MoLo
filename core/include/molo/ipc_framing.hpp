@@ -26,6 +26,19 @@ enum class OutPriority : uint8_t {
 [[nodiscard]] std::string SafeDumpJson(const nlohmann::json& j) noexcept;
 [[nodiscard]] std::optional<nlohmann::json> SafeParseJson(std::string_view raw) noexcept;
 
+[[nodiscard]] Result<nlohmann::json> ValidateV2Frame(
+    std::string_view raw,
+    uint32_t negotiated_version = 2);
+
+[[nodiscard]] nlohmann::json MakeV2Envelope(
+    std::string_view kind,
+    std::string_view type,
+    uint64_t id,
+    bool ok,
+    std::optional<std::string_view> error,
+    uint64_t ts_ms,
+    nlohmann::json payload);
+
 [[nodiscard]] Result<std::vector<uint8_t>> EncodeFrame(std::string_view json_utf8);
 
 [[nodiscard]] Result<uint32_t> DecodeFrameHeader(std::span<const uint8_t, 4> header);

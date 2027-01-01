@@ -72,6 +72,27 @@ TEST_CASE("SafeParseJson and SafeDumpJson never throw on broken JSON or invalid 
     const std::string dumped = SafeDumpJson(bad_utf8);
     REQUIRE(dumped.find("ok") != std::string::npos);
     REQUIRE(SafeParseJson(dumped).has_value());
+
+    // ValidateV2Frame enforces 256 KiB v2 limit, 64 KiB plugin.msg limit, and non-null plugin_id
+    const auto valid_pmsg = MakeV2Envelope(
+        "event", "plugin.msg", 1, true, std::nullopt, 1000,
+        nlohmann::json{{"plugin_id", "hello_molo_plugin"}, {"sub_type", "ping"}, {"data", {{"a", 1}}}});
+    REQUIRE(ValidateV2Frame(SafeDumpJson(valid_pmsg), 2).Ok());
+
+    const auto null_pid = MakeV2Envelope(
+        "event", "plugin.msg", 2, true, std::nullopt, 1000,
+        nlohmann::json{{"plugin_id", nullptr}, {"sub_type", "ping"}, {"data", nlohmann::json::object()}});
+    REQUIRE_FALSE(ValidateV2Frame(SafeDumpJson(null_pid), 2).Ok());
+
+    const auto over_plugin = MakeV2Envelope(
+        "event", "plugin.msg", 3, true, std::nullopt, 1000,
+        nlohmann::json{{"plugin_id", "mod"}, {"sub_type", "big"}, {"data", {{"b", std::string(kMaxPluginFrameBytes, 'X')}}}});
+    REQUIRE_FALSE(ValidateV2Frame(SafeDumpJson(over_plugin), 2).Ok());
+
+    const std::string over_v2 = SafeDumpJson(MakeV2Envelope(
+        "event", "log.event", 4, true, std::nullopt, 1000,
+        nlohmann::json{{"level", "info"}, {"module", "M"}, {"message", std::string(kMaxV2FrameBytes, 'A')}}));
+    REQUIRE_FALSE(ValidateV2Frame(over_v2, 2).Ok());
 }
 
 TEST_CASE("Async WriteLoop keeps logging to disk on pipe disconnect and caps shutdown drain at 200ms",

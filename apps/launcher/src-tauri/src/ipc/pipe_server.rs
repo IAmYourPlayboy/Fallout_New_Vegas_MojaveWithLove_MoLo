@@ -10,8 +10,8 @@ use tokio::task::JoinHandle;
 use crate::config::normalize_windows_path_key;
 use crate::error::MoLoError;
 use crate::ipc::protocol::{
-    decode_envelope_bytes, encode_frame, validate_frame_len, IpcEnvelope, IpcMessage, PingPayload,
-    PongPayload, IPC_PROTOCOL_VERSION,
+    decode_any_envelope_bytes, encode_frame, validate_frame_len, DecodedIpcFrame, IpcEnvelope,
+    IpcEnvelopeV2, IpcMessage, IpcMessageV2, PingPayload, PongPayload, IPC_PROTOCOL_VERSION,
 };
 
 pub const CTRL_QUEUE_CAP: usize = 128;
@@ -28,6 +28,7 @@ pub struct PipeClientPolicy {
 #[derive(Debug, Clone)]
 pub enum PipeServerEvent {
     Incoming(IpcEnvelope),
+    IncomingV2(IpcEnvelopeV2),
     Disconnected(String),
 }
 
@@ -342,8 +343,8 @@ pub fn spawn_named_pipe_server(
             if let Err(err) = reader.read_exact(&mut body).await {
                 break format!("Truncated IPC payload: {err}");
             }
-            match decode_envelope_bytes(&body) {
-                Ok(env) => {
+            match decode_any_envelope_bytes(&body) {
+                Ok(DecodedIpcFrame::V1(env)) => {
                     // Resolve pending_pings IMMEDIATELY before ctrl_in_tx.send().await!
                     if let IpcMessage::Pong(ref pong) = env.message {
                         let entry = {
@@ -362,6 +363,33 @@ pub fn spawn_named_pipe_server(
                         }
                         _ => {
                             let _ = ctrl_in_tx.send(PipeServerEvent::Incoming(env)).await;
+                        }
+                    }
+                    if is_shutdown {
+                        break "Clean process detach".to_string();
+                    }
+                }
+                Ok(DecodedIpcFrame::V2(env)) => {
+                    if let IpcMessageV2::CorePong(ref pong) = env.message {
+                        let entry = {
+                            let mut map = pings_for_task.lock().await;
+                            map.remove(&pong.nonce)
+                        };
+                        if let Some((started, tx)) = entry {
+                            let rtt_ms = started.elapsed().as_millis() as u64;
+                            let _ = tx.send((pong.clone(), rtt_ms));
+                        }
+                    }
+                    let is_shutdown = matches!(env.message, IpcMessageV2::CoreShutdown(_));
+                    match env.message {
+                        IpcMessageV2::LogEvent(_) => {
+                            let _ = log_in_tx.try_send(PipeServerEvent::IncomingV2(env));
+                        }
+                        IpcMessageV2::PluginMsg(_) => {
+                            let _ = plugin_in_tx.try_send(PipeServerEvent::IncomingV2(env));
+                        }
+                        _ => {
+                            let _ = ctrl_in_tx.send(PipeServerEvent::IncomingV2(env)).await;
                         }
                     }
                     if is_shutdown {
@@ -399,7 +427,9 @@ pub fn spawn_named_pipe_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::protocol::{CoreHelloPayload, LogEventPayload, ModuleStatusPayload};
+    use crate::ipc::protocol::{
+        decode_envelope_bytes, CoreHelloPayload, LogEventPayload, ModuleStatusPayload,
+    };
     use tokio::net::windows::named_pipe::ClientOptions;
 
     #[tokio::test]

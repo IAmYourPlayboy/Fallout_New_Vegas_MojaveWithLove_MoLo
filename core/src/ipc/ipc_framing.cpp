@@ -27,6 +27,82 @@ std::optional<nlohmann::json> SafeParseJson(std::string_view raw) noexcept {
     }
 }
 
+Result<nlohmann::json> ValidateV2Frame(std::string_view raw, uint32_t negotiated_version) {
+    if (raw.empty()) {
+        return Result<nlohmann::json>::Failure("empty IPC frame");
+    }
+    const size_t limit = (negotiated_version == 1) ? kMaxFrameBytes : kMaxV2FrameBytes;
+    if (raw.size() > limit) {
+        return Result<nlohmann::json>::Failure("IPC frame exceeds negotiated size cap");
+    }
+    auto parsed = SafeParseJson(raw);
+    if (!parsed.has_value() || !parsed->is_object()) {
+        return Result<nlohmann::json>::Failure("malformed JSON object");
+    }
+    const nlohmann::json& doc = *parsed;
+    const uint32_t v = doc.value("v", 0u);
+    if (v == 1) {
+        return Result<nlohmann::json>::Success(std::move(*parsed));
+    }
+    if (v != 2) {
+        return Result<nlohmann::json>::Failure("unsupported IPC version");
+    }
+    if (raw.size() > kMaxV2FrameBytes) {
+        return Result<nlohmann::json>::Failure("IPC v2 frame exceeds 256 KiB cap");
+    }
+    const auto type_it = doc.find("type");
+    const auto payload_it = doc.find("payload");
+    if (type_it == doc.end() || !type_it->is_string() || payload_it == doc.end() ||
+        !payload_it->is_object()) {
+        return Result<nlohmann::json>::Failure("missing type or payload object");
+    }
+    const std::string& msg_type = type_it->get_ref<const std::string&>();
+    if (msg_type == "plugin.msg") {
+        if (raw.size() > kMaxPluginFrameBytes) {
+            return Result<nlohmann::json>::Failure("plugin.msg exceeds 64 KiB cap");
+        }
+        const auto pid_it = payload_it->find("plugin_id");
+        const auto sub_it = payload_it->find("sub_type");
+        const auto data_it = payload_it->find("data");
+        if (pid_it == payload_it->end() || !pid_it->is_string() ||
+            pid_it->get_ref<const std::string&>().empty()) {
+            return Result<nlohmann::json>::Failure("plugin.msg requires non-empty string plugin_id");
+        }
+        if (sub_it == payload_it->end() || !sub_it->is_string() ||
+            sub_it->get_ref<const std::string&>().empty()) {
+            return Result<nlohmann::json>::Failure("plugin.msg requires non-empty string sub_type");
+        }
+        if (data_it == payload_it->end() || !data_it->is_object()) {
+            return Result<nlohmann::json>::Failure("plugin.msg requires JSON object data");
+        }
+    }
+    return Result<nlohmann::json>::Success(std::move(*parsed));
+}
+
+nlohmann::json MakeV2Envelope(
+    std::string_view kind,
+    std::string_view type,
+    uint64_t id,
+    bool ok,
+    std::optional<std::string_view> error,
+    uint64_t ts_ms,
+    nlohmann::json payload) {
+    nlohmann::json env = {
+        {"v", 2},
+        {"kind", kind},
+        {"type", type},
+        {"id", id},
+        {"ok", ok},
+        {"error", nullptr},
+        {"ts_ms", ts_ms},
+        {"payload", std::move(payload)},
+    };
+    if (error.has_value()) {
+        env["error"] = std::string(*error);
+    }
+    return env;
+}
+
 Result<std::vector<uint8_t>> EncodeFrame(std::string_view json_utf8) {
     if (json_utf8.empty()) {
         return Result<std::vector<uint8_t>>::Failure("cannot encode empty IPC frame");

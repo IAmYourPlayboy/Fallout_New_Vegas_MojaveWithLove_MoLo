@@ -183,6 +183,7 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
                 }
                 _ => {}
             },
+            Ok(Some(PipeServerEvent::IncomingV2(_))) => {}
             Ok(Some(PipeServerEvent::Disconnected(reason))) => {
                 panic!("Pipe disconnected prematurely before full smoke proof: {reason}");
             }

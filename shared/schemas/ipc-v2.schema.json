@@ -1,0 +1,343 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mojavewithlove.org/schemas/ipc-v2.schema.json",
+  "title": "MoLo Named Pipe IPC v2 Canonical Envelope",
+  "description": "Length-prefixed (u32 LE) UTF-8 JSON framing over \\\\.\\pipe\\MoLo_IPC_<session_id>. Canonical v2 frames are capped at 262,144 bytes (plugin.msg capped at 65,536 bytes). Legacy v1 compatibility frames remain accepted up to 1,048,576 bytes when negotiated_ipc_version == 1; legacy v1 Heartbeat is superseded in v2 by core.ping/core.pong + core.capabilities_changed.",
+  "type": "object",
+  "required": ["v", "kind", "type", "id", "ok", "error", "ts_ms", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 2
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["query", "command", "reply", "event"]
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "core.hello",
+        "launcher.welcome",
+        "core.capabilities_changed",
+        "core.ping",
+        "core.pong",
+        "core.shutdown",
+        "log.event",
+        "module.status_changed",
+        "core.fault",
+        "vfs.status",
+        "save.event",
+        "game.activity",
+        "plugin.msg"
+      ]
+    },
+    "id": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": ["string", "null"]
+    },
+    "ts_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "core.hello" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "pid",
+              "core_version",
+              "edition",
+              "exe_sha256",
+              "is_laa_4gb",
+              "vfs_mode",
+              "launch_path",
+              "phase1_duration_ms",
+              "vfs_rules_count",
+              "capabilities",
+              "modules"
+            ],
+            "properties": {
+              "pid": { "type": "integer", "minimum": 1 },
+              "core_version": { "type": "string", "minLength": 1 },
+              "edition": { "type": "string", "enum": ["SteamPCR", "SteamWW", "GOG", "Epic", "Unknown"] },
+              "exe_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "is_laa_4gb": { "type": "boolean" },
+              "vfs_mode": { "type": "string", "enum": ["active", "unavailable", "late_attached_no_early_vfs"] },
+              "launch_path": { "type": "string", "enum": ["direct", "relaunch_attach", "steam_attach"] },
+              "phase1_duration_ms": { "type": "integer", "minimum": 0 },
+              "vfs_rules_count": { "type": "integer", "minimum": 0 },
+              "capabilities": {
+                "type": "object",
+                "required": ["phase2_ready", "xnvse_active", "main_loop_tick", "vfs_active"],
+                "properties": {
+                  "phase2_ready": { "type": "boolean" },
+                  "xnvse_active": { "type": "boolean" },
+                  "main_loop_tick": { "type": "boolean" },
+                  "vfs_active": { "type": "boolean" }
+                }
+              },
+              "modules": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "version", "status"],
+                  "properties": {
+                    "id": { "type": "string", "minLength": 1 },
+                    "version": { "type": "string", "minLength": 1 },
+                    "status": {
+                      "type": "string",
+                      "enum": ["active", "disabled", "failed", "quarantined", "budget_exceeded"]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "launcher.welcome" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "negotiated_ipc_version",
+              "profile_id",
+              "log_level",
+              "enabled_modules",
+              "enabled_capabilities",
+              "limits"
+            ],
+            "properties": {
+              "negotiated_ipc_version": { "type": "integer", "enum": [1, 2] },
+              "profile_id": { "type": "string" },
+              "log_level": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
+              "enabled_modules": { "type": "array", "items": { "type": "string" } },
+              "enabled_capabilities": { "type": "array", "items": { "type": "string" } },
+              "limits": {
+                "type": "object",
+                "required": ["max_frame_bytes", "max_plugin_frame_bytes"],
+                "properties": {
+                  "max_frame_bytes": { "const": 262144 },
+                  "max_plugin_frame_bytes": { "const": 65536 }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "core.capabilities_changed" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["capabilities", "reason"],
+            "properties": {
+              "capabilities": { "type": "object" },
+              "reason": {
+                "type": "string",
+                "enum": ["phase2_ready", "xnvse_loaded", "main_loop_observed", "vfs_degraded"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "core.ping" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["nonce", "sent_ts_ms"],
+            "properties": {
+              "nonce": { "type": "string", "minLength": 1 },
+              "sent_ts_ms": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "core.pong" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["nonce", "sent_ts_ms", "core_uptime_ms"],
+            "properties": {
+              "nonce": { "type": "string", "minLength": 1 },
+              "sent_ts_ms": { "type": "integer", "minimum": 0 },
+              "core_uptime_ms": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "core.shutdown" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["reason"],
+            "properties": {
+              "reason": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "log.event" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["level", "module", "message"],
+            "properties": {
+              "level": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
+              "module": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "module.status_changed" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["module_id", "status", "detail"],
+            "properties": {
+              "module_id": { "type": "string", "minLength": 1 },
+              "status": {
+                "type": "string",
+                "enum": ["active", "disabled", "failed", "quarantined", "budget_exceeded"]
+              },
+              "seh_code": { "type": ["string", "null"] },
+              "dump_path": { "type": ["string", "null"] },
+              "detail": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "core.fault" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["module_id", "status", "detail"],
+            "properties": {
+              "module_id": { "type": "string", "minLength": 1 },
+              "status": {
+                "type": "string",
+                "enum": ["active", "disabled", "failed", "quarantined", "budget_exceeded"]
+              },
+              "seh_code": { "type": ["string", "null"] },
+              "dump_path": { "type": ["string", "null"] },
+              "detail": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "vfs.status" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": [
+              "vfs_mode",
+              "vfs_hits",
+              "vfs_cow_count",
+              "vfs_whiteouts",
+              "vfs_passthrough_count",
+              "recent_events"
+            ],
+            "properties": {
+              "vfs_mode": { "type": "string" },
+              "vfs_hits": { "type": "integer", "minimum": 0 },
+              "vfs_cow_count": { "type": "integer", "minimum": 0 },
+              "vfs_whiteouts": { "type": "integer", "minimum": 0 },
+              "vfs_passthrough_count": { "type": "integer", "minimum": 0 },
+              "recent_events": { "type": "array", "maxItems": 32 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "save.event" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["event_kind", "path_utf8", "source"],
+            "properties": {
+              "event_kind": { "type": "string", "enum": ["saved", "loaded", "renamed"] },
+              "path_utf8": { "type": "string", "minLength": 1 },
+              "source": { "type": "string", "enum": ["xnvse", "vfs_ntclose"] }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "game.activity" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["in_game", "location_utf8", "player_name_utf8", "level"],
+            "properties": {
+              "in_game": { "type": "boolean" },
+              "location_utf8": { "type": ["string", "null"] },
+              "player_name_utf8": { "type": ["string", "null"] },
+              "level": { "type": ["integer", "null"], "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "plugin.msg" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["plugin_id", "sub_type", "data"],
+            "properties": {
+              "plugin_id": { "type": "string", "minLength": 1 },
+              "sub_type": { "type": "string", "minLength": 1 },
+              "data": { "type": "object" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

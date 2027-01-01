@@ -19,7 +19,10 @@ use crate::fos::FosActivitySource;
 use crate::ipc::pipe_server::{
     spawn_named_pipe_server, PipeClientPolicy, PipeEventReceivers, PipeServerEvent,
 };
-use crate::ipc::protocol::{IpcEnvelope, IpcMessage};
+use crate::ipc::protocol::{
+    encode_v2_frame, CoreHelloPayload, IpcEnvelope, IpcEnvelopeV2, IpcKind, IpcLimitsPayload,
+    IpcMessage, IpcMessageV2, LauncherWelcomePayload,
+};
 use crate::launcher::bootstrap::{
     check_steam_active_process, find_process_by_exact_path, now_unix_ms,
     remove_session_handshake_for, resolve_runtime_binaries, run_bootstrapper, select_launch_mode,
@@ -569,6 +572,157 @@ pub async fn launch_game(
                             .await;
                             return;
                         }
+                    },
+                    PipeServerEvent::IncomingV2(IpcEnvelopeV2 { message, .. }) => match message {
+                        IpcMessageV2::CoreHello(hello_v2) => {
+                            got_hello = true;
+                            remove_session_handshake_for(&data_dir, &session_id_bg);
+                            guard_arc.lock().await.mark_connected();
+                            let hello_ed = EditionWire::from_edition_str(&hello_v2.edition) as u8;
+                            fos_arc.set_in_game(true, hello_ed);
+                            let _ = fos_arc.refresh_if_due(true).await;
+                            if let Some(ref n) = net_opt {
+                                n.notify_activity_changed().await;
+                            }
+                            let compat_hello = CoreHelloPayload {
+                                pid: hello_v2.pid,
+                                core_version: hello_v2.core_version.clone(),
+                                edition: hello_v2.edition.clone(),
+                                exe_sha256: hello_v2.exe_sha256.clone(),
+                                is_laa_4gb: hello_v2.is_laa_4gb,
+                                xnvse_active: hello_v2.capabilities.xnvse_active,
+                                modules: hello_v2.modules.clone(),
+                            };
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                snap.state = BridgeConnectionState::Connected;
+                                snap.pid = Some(hello_v2.pid);
+                                snap.hello = Some(compat_hello.clone());
+                                snap.capabilities = hello_v2.capabilities.clone();
+                                snap.plugin_statuses = hello_v2.modules.clone();
+                                snap.message = Some("Мост MoLo.Core (IPC v2) активен".to_string());
+                                snap.state_rev
+                            };
+                            let welcome = IpcEnvelopeV2 {
+                                v: 2,
+                                kind: IpcKind::Reply,
+                                id: 1,
+                                ok: true,
+                                error: None,
+                                ts_ms: now_unix_ms(),
+                                message: IpcMessageV2::LauncherWelcome(LauncherWelcomePayload {
+                                    negotiated_ipc_version: 2,
+                                    profile_id: "default".to_string(),
+                                    log_level: "info".to_string(),
+                                    enabled_modules: vec!["CoreHeartbeat".to_string()],
+                                    enabled_capabilities: vec![
+                                        "log".to_string(),
+                                        "ipc".to_string(),
+                                        "pattern_scan".to_string(),
+                                    ],
+                                    limits: IpcLimitsPayload::default(),
+                                }),
+                            };
+                            if let Ok(raw) = encode_v2_frame(&welcome) {
+                                let _ = pipe_handle_bg.send_ctrl_frame(raw).await;
+                            }
+                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:hello", rev, &compat_hello);
+                            emit_via_gate(
+                                ui_gate_opt.as_ref(),
+                                "bridge:status",
+                                rev,
+                                &BridgeStatusEvent {
+                                    state_rev: rev,
+                                    state: BridgeConnectionState::Connected,
+                                    pid: Some(hello_v2.pid),
+                                    message: Some("Мост MoLo.Core (IPC v2) активен".to_string()),
+                                },
+                            );
+                        }
+                        IpcMessageV2::CapabilitiesChanged(cap_ev) => {
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                snap.capabilities = cap_ev.capabilities.clone();
+                                snap.state_rev
+                            };
+                            emit_via_gate(
+                                ui_gate_opt.as_ref(),
+                                "bridge:capabilities",
+                                rev,
+                                &cap_ev,
+                            );
+                        }
+                        IpcMessageV2::VfsStatus(vfs) => {
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                snap.vfs_status = Some(vfs.clone());
+                                snap.state_rev
+                            };
+                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:vfs_status", rev, &vfs);
+                        }
+                        IpcMessageV2::SaveEvent(sev) => {
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                if snap.save_events.len() >= 32 {
+                                    snap.save_events.pop_front();
+                                }
+                                snap.save_events.push_back(sev.clone());
+                                snap.state_rev
+                            };
+                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:save_event", rev, &sev);
+                        }
+                        IpcMessageV2::ModuleStatusChanged(fault)
+                        | IpcMessageV2::CoreFault(fault) => {
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                if snap.faults.len() >= 32 {
+                                    snap.faults.pop_front();
+                                }
+                                snap.faults.push_back(fault.clone());
+                                snap.state_rev
+                            };
+                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:fault", rev, &fault);
+                        }
+                        IpcMessageV2::LogEvent(log_ev) => {
+                            let rev = {
+                                let mut snap = snap_arc.lock().await;
+                                snap.state_rev = snap.state_rev.saturating_add(1);
+                                if snap.logs.len() >= MAX_STORED_LOGS {
+                                    snap.logs.pop_front();
+                                }
+                                snap.logs.push_back(log_ev.clone());
+                                snap.state_rev
+                            };
+                            emit_via_gate(ui_gate_opt.as_ref(), "bridge:log", rev, &log_ev);
+                        }
+                        IpcMessageV2::CoreShutdown(bye) => {
+                            return_final(
+                                BridgeConnectionState::Disconnected,
+                                format!("Игра завершена ({})", bye.reason),
+                                &in_game_arc,
+                                &fos_arc,
+                                net_opt.as_ref(),
+                                &data_dir,
+                                &session_id_bg,
+                                &pipe_arc,
+                                &pipe_handle_bg,
+                                &snap_arc,
+                                &guard_arc,
+                                ui_gate_opt.as_ref(),
+                            )
+                            .await;
+                            return;
+                        }
+                        IpcMessageV2::LauncherWelcome(_)
+                        | IpcMessageV2::CorePing(_)
+                        | IpcMessageV2::CorePong(_)
+                        | IpcMessageV2::GameActivity(_)
+                        | IpcMessageV2::PluginMsg(_) => {}
                     },
                     PipeServerEvent::Disconnected(reason) => {
                         let st = if got_hello {
