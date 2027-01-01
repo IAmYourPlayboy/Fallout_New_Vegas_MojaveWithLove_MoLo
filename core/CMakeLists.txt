@@ -108,6 +108,7 @@ add_library(molo_core_lib STATIC
     src/vfs/vfs_path.cpp
     src/vfs/vfs_hooks.cpp
     src/sdk/hook_slab.cpp
+    src/sdk/cabi_plugin_adapter.cpp
     src/core_config.cpp
     src/session_handshake.cpp
     src/module_host.cpp
@@ -196,11 +197,22 @@ if(MSVC)
     target_compile_options(molo_vfs_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
 endif()
 
+add_library(molo_test_dummy_plugin SHARED
+    tests/test_dummy_plugin.cpp
+)
+target_include_directories(molo_test_dummy_plugin PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+if(MSVC)
+    target_compile_options(molo_test_dummy_plugin PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
+endif()
+
 add_executable(molo_sdk_tests
     tests/test_c11_abi.c
     tests/test_cabi_sdk.cpp
     tests/test_hook_slab.cpp
 )
+add_dependencies(molo_sdk_tests molo_test_dummy_plugin)
 
 target_link_libraries(molo_sdk_tests PRIVATE
     molo_core_lib
@@ -243,4 +255,5 @@ add_test(NAME test_cabi_sdk COMMAND molo_sdk_tests "[test_cabi_sdk]")
 add_test(NAME d2_mid_hook_regs_eflags_lasterr COMMAND molo_sdk_tests "[d2_mid_hook_regs_eflags_lasterr]")
 add_test(NAME d3_tls_deadlock_and_dekker COMMAND molo_sdk_tests "[d3_tls_deadlock_and_dekker]")
 add_test(NAME d4_wx_slab_quota_chaining COMMAND molo_sdk_tests "[d4_wx_slab_quota_chaining]")
+add_test(NAME d5_anti_toctou COMMAND molo_sdk_tests "[d5_anti_toctou]")
 add_test(NAME d6_tick_budget_watchdog COMMAND molo_sdk_tests "[d6_tick_budget_watchdog]")

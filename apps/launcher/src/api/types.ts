@@ -174,6 +174,7 @@ export interface MoLoProfile {
   extra_args: string[];
   launch_count: number;
   last_launched_unix_ms: number | null;
+  dev_mode?: boolean;
 }
 
 export interface ProfilesState {
@@ -194,6 +195,31 @@ export interface UpdateProfileRequest {
   log_level: CoreLogLevel | string;
   modules: Record<string, boolean>;
   extra_args: string[];
+  dev_mode?: boolean;
+}
+
+export type PluginTrustStatus =
+  | "data_only"
+  | "trusted"
+  | "untrusted"
+  | "needs_retrust"
+  | "blocked_mismatch"
+  | "missing_entry";
+
+export interface DiscoveredSdkPlugin {
+  id: string;
+  version: string;
+  tier: "data-only" | "native-x86" | string;
+  priority: number;
+  plugin_dir: string;
+  entry_dll_path: string | null;
+  current_sha256: string | null;
+  trusted_sha256: string | null;
+  trust_status: PluginTrustStatus;
+  capabilities: string[];
+  vfs_layers_count: number;
+  tick_budget_us: number;
+  ipc_rate_limit_per_sec: number;
 }
 
 export interface SocialProfileConfig {

@@ -106,6 +106,7 @@ async fn run_live_pcr_vfs_smoke() {
         extra_args: Vec::new(),
         launch_count: 0,
         last_launched_unix_ms: None,
+        dev_mode: false,
     };
     let config_path =
         write_profile_runtime_config(data_dir, &prof).expect("write profile molo.config.json");

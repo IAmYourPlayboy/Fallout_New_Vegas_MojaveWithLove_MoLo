@@ -167,6 +167,23 @@ export const RU = {
     empty: "Плагины .esm / .esp в папке Data не обнаружены.",
     loading: "Чтение списка плагинов...",
     noInstallation: "Выберите установку игры для просмотра плагинов.",
+    sdkHeading: "Плагины MoLo SDK (molo-plugin.toml)",
+    sdkSubtitle:
+      "Декларативные VFS-слои (data-only) и нативные x86-плагины с SHA-256 проверкой перед запуском.",
+    devModeBadge: "Режим разработчика (dev_mode)",
+    devModeToggle: "Включить dev_mode для профиля",
+    devModeHint:
+      "В dev_mode пересобранные DLL помечаются жёлтым и подтверждаются в один клик.",
+    sdkEmpty:
+      "SDK-плагины в %LOCALAPPDATA%\\MojaveWithLove\\plugins\\ пока не установлены.",
+    retrustBtn: "Переподтвердить SHA-256",
+    trustBtn: "Одобрить SHA-256",
+    trustTrusted: "Проверен (SHA-256)",
+    trustDataOnly: "Только данные (0 VAS)",
+    trustNeedsRetrust: "Пересобран — нужен re-trust",
+    trustBlocked: "Заблокирован: SHA-256 не совпадает",
+    trustUntrusted: "Не одобрен",
+    trustMissing: "DLL не найдена",
   },
 
   companions: {

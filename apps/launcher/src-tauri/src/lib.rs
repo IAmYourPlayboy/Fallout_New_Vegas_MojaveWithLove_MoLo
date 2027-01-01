@@ -109,6 +109,9 @@ pub fn run() {
             commands::list_ini_backups,
             commands::restore_ini_backup,
             commands::list_installation_plugins,
+            commands::list_sdk_plugins,
+            commands::trust_sdk_plugin,
+            commands::set_profile_dev_mode,
             commands::open_logs_dir,
         ]);
 

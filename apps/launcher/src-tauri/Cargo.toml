@@ -1,13 +1,22 @@
 [package]
 name = "molo-launcher"
-version = "0.3.0"
+version = "0.4.0"
 description = "#MojaveWithLove (MoLo) — Companion Launcher & Runtime Platform for Fallout: New Vegas"
 authors = ["IAmYourPlayboy"]
 edition = "2021"
+default-run = "molo-launcher"
 
 [lib]
 name = "molo_launcher_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "molo-launcher"
+path = "src/main.rs"
+
+[[bin]]
+name = "molo-sdk"
+path = "src/bin/molo_sdk.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

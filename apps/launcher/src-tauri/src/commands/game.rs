@@ -10,6 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::Mutex;
 
 use crate::bridges::activity_source::IpcBridgeActivitySource;
+use crate::bridges::plugins_manifest::resolve_launch_plugins;
 use crate::bridges::vfs_manifest::{compile_vfs_manifest, CompileVfsManifestParams};
 use crate::config::{load_config, normalize_windows_path_key, save_config};
 use crate::discovery::plugins::default_plugins_txt_path;
@@ -349,6 +350,34 @@ pub async fn launch_game(
         .as_ref()
         .map(|p| p.id.as_str())
         .unwrap_or("default");
+    let active_dev_mode = selected_profile.as_ref().is_some_and(|p| p.dev_mode);
+    let enabled_modules = selected_profile
+        .as_ref()
+        .map(|p| p.modules.clone())
+        .unwrap_or_default();
+    let resolved_plugins = match resolve_launch_plugins(
+        &state.data_dir,
+        active_profile_id,
+        &enabled_modules,
+        inst.edition.as_str(),
+        active_dev_mode,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            fail_launch(
+                ui_gate_opt.as_ref(),
+                &state.guard,
+                &state.snapshot,
+                &state.fos_source,
+                &state.bridge_activity,
+                net_opt.as_ref(),
+                None,
+                err.to_string(),
+            )
+            .await;
+            return Err(err.to_string());
+        }
+    };
     let game_data_dir = PathBuf::from(&inst.install_path).join("Data");
     let docs_ini_dir = default_ini_dir().ok();
     let plugins_txt_path = default_plugins_txt_path();
@@ -362,8 +391,8 @@ pub async fn launch_game(
         plugins_txt_path: plugins_txt_path.as_deref(),
         saves_dir: saves_dir.as_deref(),
         xnvse_shim_path: None,
-        extra_layers: &[],
-        native_plugins: &[],
+        extra_layers: &resolved_plugins.vfs_layers,
+        native_plugins: &resolved_plugins.native_plugins,
         extra_ini_overrides: &[],
     }) {
         Ok(p) => Some(p.to_string_lossy().to_string()),

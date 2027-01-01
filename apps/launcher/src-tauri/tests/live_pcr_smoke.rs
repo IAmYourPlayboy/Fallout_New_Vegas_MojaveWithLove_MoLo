@@ -87,6 +87,7 @@ async fn live_steam_pcr_non_destructive_bridge_smoke() {
         extra_args: Vec::new(),
         launch_count: 0,
         last_launched_unix_ms: None,
+        dev_mode: false,
     };
     let config_path = write_profile_runtime_config(&data_dir, &smoke_profile)
         .expect("profile molo.config.json written");

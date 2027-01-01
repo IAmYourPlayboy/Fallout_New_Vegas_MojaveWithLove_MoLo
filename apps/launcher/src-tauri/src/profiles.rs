@@ -19,6 +19,8 @@ pub struct MoLoProfile {
     pub extra_args: Vec<String>,
     pub launch_count: u64,
     pub last_launched_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub dev_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct UpdateProfileRequest {
     pub log_level: String,
     pub modules: BTreeMap<String, bool>,
     pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub dev_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +124,7 @@ pub fn load_or_seed_profiles(data_dir: &Path) -> Result<ProfilesState, MoLoError
         extra_args: Vec::new(),
         launch_count: 0,
         last_launched_unix_ms: None,
+        dev_mode: false,
     };
     let state = ProfilesState {
         active_profile_id: id,
@@ -156,6 +161,7 @@ pub fn create_profile(
         extra_args: source.map(|s| s.extra_args.clone()).unwrap_or_default(),
         launch_count: 0,
         last_launched_unix_ms: None,
+        dev_mode: source.map(|s| s.dev_mode).unwrap_or(false),
     };
 
     state.profiles.push(profile.clone());
@@ -187,7 +193,27 @@ pub fn update_profile(
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
         .collect();
+    if let Some(dm) = req.dev_mode {
+        target.dev_mode = dm;
+    }
 
+    let updated = target.clone();
+    save_profiles_state(data_dir, &state)?;
+    Ok(updated)
+}
+
+pub fn set_profile_dev_mode(
+    data_dir: &Path,
+    profile_id: &str,
+    dev_mode: bool,
+) -> Result<MoLoProfile, MoLoError> {
+    let mut state = load_or_seed_profiles(data_dir)?;
+    let target = state
+        .profiles
+        .iter_mut()
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| MoLoError::Validation(format!("Профиль {profile_id} не найден.")))?;
+    target.dev_mode = dev_mode;
     let updated = target.clone();
     save_profiles_state(data_dir, &state)?;
     Ok(updated)
@@ -318,9 +344,11 @@ mod tests {
                 log_level: "debug".into(),
                 modules: mods,
                 extra_args: vec![],
+                dev_mode: Some(true),
             },
         )
         .expect("update ok");
+        assert!(updated.dev_mode);
         assert_eq!(updated.log_level, "debug");
         assert_eq!(updated.modules.get("CoreHeartbeat"), Some(&false));
 

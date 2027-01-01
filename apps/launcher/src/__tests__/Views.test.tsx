@@ -6,6 +6,7 @@ import App from "../App";
 import type {
   BridgeListeners,
   CreateProfileRequest,
+  DiscoveredSdkPlugin,
   GameIniSettings,
   GameInstallation,
   IniReadResponse,
@@ -34,6 +35,10 @@ const mockReadIni = vi.fn<() => Promise<IniReadResponse>>();
 const mockSaveIni = vi.fn<(s: GameIniSettings) => Promise<IniReadResponse>>();
 const mockRestoreIni = vi.fn<(id: string) => Promise<IniReadResponse>>();
 const mockListPlugins = vi.fn<(id: string) => Promise<PluginEntry[]>>();
+const mockListSdkPlugins = vi.fn<(pid?: string | null) => Promise<DiscoveredSdkPlugin[]>>();
+const mockTrustSdkPlugin =
+  vi.fn<(id: string, sha: string, pid?: string | null) => Promise<DiscoveredSdkPlugin[]>>();
+const mockSetProfileDevMode = vi.fn<(pid: string, dm: boolean) => Promise<MoLoProfile>>();
 const mockGetSocial = vi.fn<() => Promise<SocialProfileConfig>>();
 const mockSaveSocial = vi.fn<(p: SocialProfileConfig) => Promise<SocialProfileConfig>>();
 const mockNetSyncState = vi.fn<() => Promise<NetSnapshot>>();
@@ -115,6 +120,10 @@ vi.mock("../api", () => ({
   listIniBackups: vi.fn().mockResolvedValue([]),
   restoreIniBackup: (id: string) => mockRestoreIni(id),
   listInstallationPlugins: (id: string) => mockListPlugins(id),
+  listSdkPlugins: (pid?: string | null) => mockListSdkPlugins(pid),
+  trustSdkPlugin: (id: string, sha: string, pid?: string | null) =>
+    mockTrustSdkPlugin(id, sha, pid),
+  setProfileDevMode: (pid: string, dm: boolean) => mockSetProfileDevMode(pid, dm),
   getSocialProfile: () => mockGetSocial(),
   saveSocialProfile: (p: SocialProfileConfig) => mockSaveSocial(p),
   netSyncState: () => mockNetSyncState(),
@@ -264,6 +273,9 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
         load_order_index: null,
       },
     ]);
+    mockListSdkPlugins.mockResolvedValue([]);
+    mockTrustSdkPlugin.mockResolvedValue([]);
+    mockSetProfileDevMode.mockResolvedValue({ ...defaultProfile, dev_mode: true });
     mockGetSocial.mockResolvedValue({
       callsign: "Курьер",
       share_game_activity: true,
@@ -620,5 +632,42 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     // Clear logs removes entries
     await user.click(screen.getByRole("button", { name: /^Очистить$/i }));
     expect(screen.queryByText(/Pattern miss/i)).not.toBeInTheDocument();
+  });
+
+  it("shows yellow dev_mode badge and 1-click SHA-256 re-trust for rebuilt SDK plugins", async () => {
+    const user = userEvent.setup();
+    const devProfile: MoLoProfile = { ...defaultProfile, dev_mode: true };
+    mockListProfiles.mockResolvedValue({
+      active_profile_id: devProfile.id,
+      profiles: [devProfile],
+    });
+    const rebuiltPlugin: DiscoveredSdkPlugin = {
+      id: "hello_molo_plugin",
+      version: "0.4.0",
+      tier: "native-x86",
+      priority: 100,
+      plugin_dir: "C:\\Local\\plugins\\hello_molo_plugin",
+      entry_dll_path: "C:\\Local\\plugins\\hello_molo_plugin\\hello_molo_plugin.dll",
+      current_sha256: "b".repeat(64),
+      trusted_sha256: "a".repeat(64),
+      trust_status: "needs_retrust",
+      capabilities: ["log", "ipc"],
+      vfs_layers_count: 0,
+      tick_budget_us: 250,
+      ipc_rate_limit_per_sec: 20,
+    };
+    mockListSdkPlugins.mockResolvedValue([rebuiltPlugin]);
+    mockTrustSdkPlugin.mockResolvedValue([{ ...rebuiltPlugin, trust_status: "trusted" }]);
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^Плагины и данные$/i }));
+    expect(await screen.findByText(/Режим разработчика \(dev_mode\)/i)).toBeInTheDocument();
+    const retrustBtn = await screen.findByRole("button", { name: /Переподтвердить SHA-256/i });
+    await user.click(retrustBtn);
+    expect(mockTrustSdkPlugin).toHaveBeenCalledWith(
+      "hello_molo_plugin",
+      "b".repeat(64),
+      devProfile.id,
+    );
   });
 });

@@ -112,11 +112,13 @@ export function App() {
           {activeTab === "plugins" ? (
             <PluginsView
               selectedInstallation={bridgeHook.selectedInstallation}
+              activeProfile={profilesHook.activeProfile}
               plugins={pluginsHook.plugins}
               loading={pluginsHook.loading}
               error={pluginsHook.error}
               onReload={pluginsHook.reload}
               onRemoveInstallation={bridgeHook.removeInstallation}
+              onProfileReload={profilesHook.reload}
             />
           ) : null}
 

@@ -11,6 +11,7 @@ import type {
   CoreFaultPayload,
   CoreHelloPayload,
   CreateProfileRequest,
+  DiscoveredSdkPlugin,
   GameIniSettings,
   GameInstallation,
   HeartbeatEvent,
@@ -133,6 +134,39 @@ export async function listInstallationPlugins(
     return [];
   }
   return invoke<PluginEntry[]>("list_installation_plugins", { installationId });
+}
+
+export async function listSdkPlugins(
+  profileId?: string | null,
+): Promise<DiscoveredSdkPlugin[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<DiscoveredSdkPlugin[]>("list_sdk_plugins", {
+    profileId: profileId ?? null,
+  });
+}
+
+export async function trustSdkPlugin(
+  pluginId: string,
+  sha256: string,
+  profileId?: string | null,
+): Promise<DiscoveredSdkPlugin[]> {
+  return invoke<DiscoveredSdkPlugin[]>("trust_sdk_plugin", {
+    pluginId,
+    sha256,
+    profileId: profileId ?? null,
+  });
+}
+
+export async function setProfileDevMode(
+  profileId: string,
+  devMode: boolean,
+): Promise<MoLoProfile> {
+  return invoke<MoLoProfile>("set_profile_dev_mode", {
+    profileId,
+    devMode,
+  });
 }
 
 export async function getBridgeState(): Promise<BridgeSnapshot> {
