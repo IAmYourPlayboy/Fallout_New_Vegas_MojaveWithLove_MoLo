@@ -14,6 +14,8 @@ import type {
   NetSnapshot,
   PluginEntry,
   ProfilesState,
+  RestoredSaveResult,
+  SaveAtlasSnapshot,
   SocialProfileConfig,
   UpdateProfileRequest,
 } from "../api";
@@ -39,6 +41,9 @@ const mockListSdkPlugins = vi.fn<(pid?: string | null) => Promise<DiscoveredSdkP
 const mockTrustSdkPlugin =
   vi.fn<(id: string, sha: string, pid?: string | null) => Promise<DiscoveredSdkPlugin[]>>();
 const mockSetProfileDevMode = vi.fn<(pid: string, dm: boolean) => Promise<MoLoProfile>>();
+const mockGetSaveAtlas = vi.fn<() => Promise<SaveAtlasSnapshot>>();
+const mockTagSaveBranch = vi.fn<(id: string, tag: string | null) => Promise<SaveAtlasSnapshot>>();
+const mockRestoreSaveBranch = vi.fn<(id: string, stem: string) => Promise<RestoredSaveResult>>();
 const mockGetSocial = vi.fn<() => Promise<SocialProfileConfig>>();
 const mockSaveSocial = vi.fn<(p: SocialProfileConfig) => Promise<SocialProfileConfig>>();
 const mockNetSyncState = vi.fn<() => Promise<NetSnapshot>>();
@@ -124,6 +129,9 @@ vi.mock("../api", () => ({
   trustSdkPlugin: (id: string, sha: string, pid?: string | null) =>
     mockTrustSdkPlugin(id, sha, pid),
   setProfileDevMode: (pid: string, dm: boolean) => mockSetProfileDevMode(pid, dm),
+  getSaveAtlas: () => mockGetSaveAtlas(),
+  tagSaveBranch: (id: string, tag: string | null) => mockTagSaveBranch(id, tag),
+  restoreSaveBranch: (id: string, stem: string) => mockRestoreSaveBranch(id, stem),
   getSocialProfile: () => mockGetSocial(),
   saveSocialProfile: (p: SocialProfileConfig) => mockSaveSocial(p),
   netSyncState: () => mockNetSyncState(),
@@ -276,6 +284,24 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
     mockListSdkPlugins.mockResolvedValue([]);
     mockTrustSdkPlugin.mockResolvedValue([]);
     mockSetProfileDevMode.mockResolvedValue({ ...defaultProfile, dev_mode: true });
+    mockGetSaveAtlas.mockResolvedValue({
+      saves_dir: "D:\\Документы\\My Games\\FalloutNV\\Saves",
+      nodes: [],
+      total_backup_bytes: 0,
+      backup_count: 0,
+    });
+    mockTagSaveBranch.mockResolvedValue({
+      saves_dir: "D:\\Документы\\My Games\\FalloutNV\\Saves",
+      nodes: [],
+      total_backup_bytes: 0,
+      backup_count: 0,
+    });
+    mockRestoreSaveBranch.mockResolvedValue({
+      target_fos_path: "D:\\Документы\\My Games\\FalloutNV\\Saves\\Branch_01.fos",
+      target_nvse_path: null,
+      write_order: ["Branch_01.fos"],
+      suppressed_names: ["Branch_01.fos"],
+    });
     mockGetSocial.mockResolvedValue({
       callsign: "Курьер",
       share_game_activity: true,
@@ -669,5 +695,49 @@ describe("MoLo v0.2 6-View Launcher & Offline Global Chat", () => {
       "b".repeat(64),
       devProfile.id,
     );
+  });
+
+  it("renders SaveAtlasView branch tree, tags a faction branch, and restores to a new slot", async () => {
+    const user = userEvent.setup();
+    const atlasSnap: SaveAtlasSnapshot = {
+      saves_dir: "D:\\Документы\\My Games\\FalloutNV\\Saves",
+      backup_count: 1,
+      total_backup_bytes: 4096,
+      nodes: [
+        {
+          id: "abc123",
+          filename: "Save_01.fos",
+          player_name: "Гиф",
+          player_title: "Изгнанник",
+          player_level: 12,
+          location: "Дамба Гувера",
+          playtime: "012.00.00",
+          save_number: 42,
+          modified_unix_ms: 1700000000000,
+          has_nvse_cosave: true,
+          parent_id: null,
+          edge_kind: "header_monotonic",
+          branch_tag: null,
+          thumb_path: null,
+          backup_size_bytes: 4096,
+        },
+      ],
+    };
+    mockGetSaveAtlas.mockResolvedValue(atlasSnap);
+    mockTagSaveBranch.mockResolvedValue({
+      ...atlasSnap,
+      nodes: [{ ...atlasSnap.nodes[0]!, branch_tag: "НКР" }],
+    });
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^Атлас сохранений$/i }));
+    expect(await screen.findByText(/Дамба Гувера/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^НКР$/i }));
+    expect(mockTagSaveBranch).toHaveBeenCalledWith("abc123", "НКР");
+
+    const slotInput = screen.getByPlaceholderText(/Имя нового слота/i);
+    await user.type(slotInput, "Branch_NCR");
+    await user.click(screen.getByRole("button", { name: /Откатить в новый слот/i }));
+    expect(mockRestoreSaveBranch).toHaveBeenCalledWith("abc123", "Branch_NCR");
   });
 });

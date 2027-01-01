@@ -14,6 +14,7 @@ const NAV_ORDER: NavTabId[] = [
   "profiles",
   "ini",
   "plugins",
+  "saves",
   "companions",
   "diagnostics",
 ];

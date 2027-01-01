@@ -222,6 +222,40 @@ export interface DiscoveredSdkPlugin {
   ipc_rate_limit_per_sec: number;
 }
 
+export type SaveEdgeKind = "xnvse" | "header_monotonic" | "unlinked";
+
+export interface SaveAtlasNode {
+  id: string;
+  filename: string;
+  player_name: string;
+  player_title: string;
+  player_level: number;
+  location: string;
+  playtime: string;
+  save_number: number;
+  modified_unix_ms: number;
+  has_nvse_cosave: boolean;
+  parent_id: string | null;
+  edge_kind: SaveEdgeKind;
+  branch_tag: string | null;
+  thumb_path: string | null;
+  backup_size_bytes: number;
+}
+
+export interface SaveAtlasSnapshot {
+  saves_dir: string;
+  nodes: SaveAtlasNode[];
+  total_backup_bytes: number;
+  backup_count: number;
+}
+
+export interface RestoredSaveResult {
+  target_fos_path: string;
+  target_nvse_path: string | null;
+  write_order: string[];
+  suppressed_names: string[];
+}
+
 export interface SocialProfileConfig {
   callsign: string;
   share_game_activity: boolean;

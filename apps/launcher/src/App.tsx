@@ -15,6 +15,7 @@ import { HomeView } from "./views/HomeView";
 import { IniSettingsView } from "./views/IniSettingsView";
 import { PluginsView } from "./views/PluginsView";
 import { ProfilesView } from "./views/ProfilesView";
+import { SaveAtlasView } from "./views/SaveAtlasView";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>("home");
@@ -121,6 +122,8 @@ export function App() {
               onProfileReload={profilesHook.reload}
             />
           ) : null}
+
+          {activeTab === "saves" ? <SaveAtlasView /> : null}
 
           {activeTab === "companions" ? (
             <CompanionsView

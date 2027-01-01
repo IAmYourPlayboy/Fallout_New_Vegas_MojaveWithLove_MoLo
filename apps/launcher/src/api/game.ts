@@ -24,6 +24,8 @@ import type {
   PluginEntry,
   PongEvent,
   ProfilesState,
+  RestoredSaveResult,
+  SaveAtlasSnapshot,
   SaveEventPayload,
   UiResyncPayload,
   UpdateProfileRequest,
@@ -166,6 +168,35 @@ export async function setProfileDevMode(
   return invoke<MoLoProfile>("set_profile_dev_mode", {
     profileId,
     devMode,
+  });
+}
+
+export async function getSaveAtlas(): Promise<SaveAtlasSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      saves_dir: "",
+      nodes: [],
+      total_backup_bytes: 0,
+      backup_count: 0,
+    };
+  }
+  return invoke<SaveAtlasSnapshot>("get_save_atlas");
+}
+
+export async function tagSaveBranch(
+  nodeId: string,
+  tag: string | null,
+): Promise<SaveAtlasSnapshot> {
+  return invoke<SaveAtlasSnapshot>("tag_save_branch", { nodeId, tag });
+}
+
+export async function restoreSaveBranch(
+  nodeId: string,
+  targetStem: string,
+): Promise<RestoredSaveResult> {
+  return invoke<RestoredSaveResult>("restore_save_branch", {
+    nodeId,
+    targetStem,
   });
 }
 

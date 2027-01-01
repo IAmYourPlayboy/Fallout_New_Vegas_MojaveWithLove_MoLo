@@ -5,6 +5,7 @@ export type NavTabId =
   | "profiles"
   | "ini"
   | "plugins"
+  | "saves"
   | "companions"
   | "diagnostics";
 
@@ -18,7 +19,7 @@ export const RU = {
   brandTitle: "#MojaveWithLove",
   brandShort: "MoLo",
   brandSub: "Платформа запуска и расширения Fallout: New Vegas",
-  versionBadge: "v0.3",
+  versionBadge: "v0.4",
   legalTag: "Non-Destructive · Zero Bethesda Assets",
 
   window: {
@@ -37,6 +38,7 @@ export const RU = {
     profiles: "Профили",
     ini: "Настройки игры",
     plugins: "Плагины и данные",
+    saves: "Атлас сохранений",
     companions: "Сообщники",
     diagnostics: "Диагностика и логи",
   } satisfies Record<NavTabId, string>,
@@ -184,6 +186,26 @@ export const RU = {
     trustBlocked: "Заблокирован: SHA-256 не совпадает",
     trustUntrusted: "Не одобрен",
     trustMissing: "DLL не найдена",
+  },
+
+  saves: {
+    heading: "Атлас сохранений (корни дерева)",
+    subtitle:
+      "Ветки прохождения (Цезарь / НКР / Хаус), парные .nvse ко-сейвы и безопасный откат в новый слот без перезаписи живых .fos.",
+    refreshBtn: "Обновить сохранения",
+    empty: "Сохранения .fos в каталоге My Games\\FalloutNV\\Saves не найдены.",
+    loading: "Сканирование сохранений...",
+    tagPlaceholder: "Тег ветки (напр. НКР / Цезарь / Хаус)",
+    saveTagBtn: "Сохранить тег",
+    restorePlaceholder: "Имя нового слота (без перезаписи)",
+    restoreBtn: "Откатить в новый слот",
+    restoredNotice: (fosPath: string): string =>
+      `Ветка безопасно восстановлена в новый файл: ${fosPath}`,
+    edgeLabel: (kind: "xnvse" | "header_monotonic" | "unlinked"): string => {
+      if (kind === "xnvse") return "xnvse (точная связь)";
+      if (kind === "header_monotonic") return "header_monotonic";
+      return "unlinked (корень)";
+    },
   },
 
   companions: {

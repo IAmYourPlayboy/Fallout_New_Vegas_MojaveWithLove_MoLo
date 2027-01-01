@@ -112,6 +112,9 @@ pub fn run() {
             commands::list_sdk_plugins,
             commands::trust_sdk_plugin,
             commands::set_profile_dev_mode,
+            commands::get_save_atlas,
+            commands::tag_save_branch,
+            commands::restore_save_branch,
             commands::open_logs_dir,
         ]);
 

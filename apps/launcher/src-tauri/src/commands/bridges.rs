@@ -3,6 +3,9 @@ use tauri::State;
 use crate::bridges::plugins_manifest::{
     discover_sdk_plugins, trust_plugin_sha256, DiscoveredSdkPlugin,
 };
+use crate::bridges::save_atlas::{RestoredSaveResult, SaveAtlasService, SaveAtlasSnapshot};
+use crate::config::load_config;
+use crate::fos::{codepage_from_pref, default_saves_dir};
 use crate::profiles::{self, MoLoProfile};
 use crate::state::AppState;
 
@@ -44,5 +47,55 @@ pub async fn set_profile_dev_mode(
     state: State<'_, AppState>,
 ) -> Result<MoLoProfile, String> {
     profiles::set_profile_dev_mode(&state.data_dir, &profile_id, dev_mode)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_save_atlas(state: State<'_, AppState>) -> Result<SaveAtlasSnapshot, String> {
+    let saves_dir = default_saves_dir()
+        .ok_or_else(|| "Не удалось определить каталог сохранений FalloutNV\\Saves".to_string())?;
+    let encoding_pref = {
+        let _lock = state
+            .config_mu
+            .lock()
+            .map_err(|_| "Блокировка конфигурации повреждена".to_string())?;
+        load_config(&state.data_dir)
+            .ok()
+            .and_then(|c| c.social.fos_encoding)
+    };
+    let cp = codepage_from_pref(encoding_pref.as_deref());
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let svc = SaveAtlasService::new(data_dir);
+        svc.ingest_directory(&saves_dir, cp, None)
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока SaveAtlas: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn tag_save_branch(
+    node_id: String,
+    tag: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SaveAtlasSnapshot, String> {
+    let saves_dir = default_saves_dir()
+        .ok_or_else(|| "Не удалось определить каталог сохранений FalloutNV\\Saves".to_string())?;
+    let svc = SaveAtlasService::new(state.data_dir.clone());
+    svc.tag_branch(&saves_dir, &node_id, tag)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn restore_save_branch(
+    node_id: String,
+    target_stem: String,
+    state: State<'_, AppState>,
+) -> Result<RestoredSaveResult, String> {
+    let saves_dir = default_saves_dir()
+        .ok_or_else(|| "Не удалось определить каталог сохранений FalloutNV\\Saves".to_string())?;
+    let svc = SaveAtlasService::new(state.data_dir.clone());
+    svc.restore_branch(&node_id, &target_stem, &saves_dir)
         .map_err(|e| e.to_string())
 }

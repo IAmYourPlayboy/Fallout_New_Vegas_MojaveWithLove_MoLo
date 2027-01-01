@@ -1,14 +1,20 @@
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use sha2::{Digest, Sha256};
+
+use crate::config::atomic_write_bytes;
+use crate::error::MoLoError;
 use crate::net::{ActivitySnapshot, ActivitySource};
 
 pub const FOS_MAGIC: &[u8; 11] = b"FO3SAVEGAME";
 pub const MAX_FOS_HEADER_SIZE: usize = 4096;
+pub const MAX_FOS_PREVIEW_DIM: u32 = 4096;
+pub const MAX_FOS_PREVIEW_RGB_BYTES: usize = 48 * 1024 * 1024;
 const FOS_PREFIX_LEN: usize = 15; // 11-byte magic + 4-byte LE header size
 const FOS_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const FOS_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -239,6 +245,209 @@ pub fn read_fos_header_file(path: &Path, codepage: u32) -> Result<FosHeader, Str
     }
     buf.truncate(total);
     parse_fos_header_bytes(&buf, codepage)
+}
+
+/// Validates RGB24 preview dimensions and remaining file size strictly before allocation.
+pub fn validate_fos_preview_bounds(
+    header: &FosHeader,
+    total_file_len: u64,
+) -> Result<usize, String> {
+    if header.width == 0
+        || header.height == 0
+        || header.width > MAX_FOS_PREVIEW_DIM
+        || header.height > MAX_FOS_PREVIEW_DIM
+    {
+        return Err(format!(
+            "FOS preview dimensions {}x{} out of bounds (1..={MAX_FOS_PREVIEW_DIM})",
+            header.width, header.height
+        ));
+    }
+    let declared_bytes = (header.width as usize)
+        .checked_mul(header.height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "FOS preview byte size overflow".to_string())?;
+    if declared_bytes > MAX_FOS_PREVIEW_RGB_BYTES {
+        return Err(format!(
+            "FOS preview size {declared_bytes} exceeds cap {MAX_FOS_PREVIEW_RGB_BYTES}"
+        ));
+    }
+    let remaining = total_file_len
+        .checked_sub(header.header_end_offset as u64)
+        .ok_or_else(|| "FOS file shorter than header_end_offset".to_string())?;
+    if (declared_bytes as u64) > remaining {
+        return Err(format!(
+            "FOS declared preview bytes {declared_bytes} exceed remaining file size {remaining}"
+        ));
+    }
+    Ok(declared_bytes)
+}
+
+/// Opens a `.fos` file with `FILE_SHARE_READ | WRITE | DELETE` and extracts both the parsed header
+/// and validated RGB24 preview pixels.
+pub fn read_fos_header_and_rgb24(
+    path: &Path,
+    codepage: u32,
+) -> Result<(FosHeader, Vec<u8>), String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(7);
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open FOS file {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("failed to stat FOS file {}: {e}", path.display()))?
+        .len();
+
+    let mut hdr_buf = vec![0u8; FOS_PREFIX_LEN + MAX_FOS_HEADER_SIZE];
+    let mut total = 0usize;
+    while total < hdr_buf.len() {
+        match file.read(&mut hdr_buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to read FOS header {}: {e}", path.display())),
+        }
+    }
+    hdr_buf.truncate(total);
+    let header = parse_fos_header_bytes(&hdr_buf, codepage)?;
+    let declared_bytes = validate_fos_preview_bounds(&header, file_len)?;
+
+    file.seek(SeekFrom::Start(header.header_end_offset as u64))
+        .map_err(|e| format!("failed to seek FOS preview {}: {e}", path.display()))?;
+    let mut rgb = vec![0u8; declared_bytes];
+    file.read_exact(&mut rgb)
+        .map_err(|e| format!("failed to read FOS RGB24 preview {}: {e}", path.display()))?;
+    Ok((header, rgb))
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(payload);
+    let crc = crc32_ieee(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Pure safe Rust RFC-2083 PNG encoder (stored zlib blocks, RGB24 color type 2) with zero extra crates.
+pub fn encode_rgb24_to_png(width: u32, height: u32, rgb24: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "PNG dimension overflow".to_string())?;
+    if width == 0 || height == 0 || rgb24.len() != expected {
+        return Err("Invalid RGB24 buffer dimensions for PNG encoding".to_string());
+    }
+
+    let stride = (width as usize) * 3;
+    let raw_len = (height as usize) * (stride + 1);
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in 0..(height as usize) {
+        raw.push(0u8); // Filter type 0 (None)
+        let start = row * stride;
+        raw.extend_from_slice(&rgb24[start..start + stride]);
+    }
+
+    // Wrap raw scanlines in valid zlib stored blocks (max 65535 B per block)
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FLG: no dict, check bits valid (0x7801 % 31 == 0)
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let is_final = offset + chunk_len == raw.len();
+        zlib.push(if is_final { 0x01 } else { 0x00 });
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type = Truecolor RGB
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+/// Extracts and caches a `.fos` RGB24 preview thumbnail at `<thumb_cache_dir>/<sha256>.png`.
+pub fn extract_fos_preview_png(
+    fos_path: &Path,
+    thumb_cache_dir: &Path,
+    codepage: u32,
+) -> Result<PathBuf, MoLoError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(7);
+    }
+    let mut f = opts.open(fos_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let sha_hex = format!("{:x}", hasher.finalize());
+    drop(f);
+
+    let out_path = thumb_cache_dir.join(format!("{sha_hex}.png"));
+    if out_path.is_file() {
+        return Ok(out_path);
+    }
+
+    let (header, rgb24) =
+        read_fos_header_and_rgb24(fos_path, codepage).map_err(MoLoError::Validation)?;
+    let png_bytes =
+        encode_rgb24_to_png(header.width, header.height, &rgb24).map_err(MoLoError::Validation)?;
+    atomic_write_bytes(&out_path, &png_bytes, true)?;
+    Ok(out_path)
 }
 
 fn is_valid_fos_filename(name: &str) -> bool {
