@@ -1,42 +1,63 @@
-# `#MojaveWithLove` (`MoLo`) `v0.3` — Мастер-план неткода v3.1 (Telegram-Grade Надёжность + Apple-Style 4 Блока)
+# `#MojaveWithLove` (`MoLo`) `v0.3` — Мастер-план неткода v8 (FNV-Grounded + Telegram-Grade Надёжность + Apple-Style 4 Блока)
 
 > **Дата:** 2027-01-01
-> **Статус:** **v3.1 — Финальный прогон-лабиринт (360° аудит стыков) пройден, готов к Фазам 0–6**
+> **Статус:** **v8 — КОНВЕРГЕНЦИЯ ДОСТИГНУТА (`Round 6: CRITICAL=0, IMPORTANT=0, MINOR=3` — закрыты 3 финальных minor-штриха) — ГОТОВ К РЕАЛИЗАЦИИ**
 > **База кодовой ветки:** `MoLo v0.2` (`feat/v0.2-launcher-suite` → `main`), оффлайн-UI развязан через `src/hooks/useSocialPreview.ts`, `src/views/CompanionsView.tsx`, `src/components/GlobalChatDock.tsx` и `src/styles/theme.css`.
 
 ---
 
-## 0. Философия v3: стальная безотказность без раздувания багов
+## 0. FNV Reality Check — Реальный рентген игры и границы `v0.3`
 
-1. **Убиваем классы багов конструкцией (из v2):** вырезаны stateful push-дельты ростера (`page_rev`, `overflow`, per-socket фильтры), лишние пути догона истории (`SyncFrom`, тяжёлый `GapReset`), асимметричный Ed25519 для self-issued токенов и размазанный Win32 `unsafe`.
-2. **Объединяем систему в 4 монолитных Apple-style блока (Silos):** как подсистемы на одном кристалле Apple Silicon — никакого зоопарка микросервисов и 20 мелких менеджеров; на сервере 1 статический бинарник из 3 вертикальных блоков (`edge.rs` → `hub.rs` → `vault.rs`), на клиенте 3 чистых слоя (`Transport` → `Local-First` → `Thin UI`).
-3. **Добавляем только хирургические «телеграмовские» примитивы надёжности** (по 15–35 изолированных строк каждый, 0 раздувания стейта):
-   - **`SessionGuard` (RAII на `Drop`)** — 0 утечек сессий, призраков в «Сообщниках» и счётчиков IP даже при панике.
-   - **RFC 8305 Happy Eyeballs v2** (гонка IPv6 + IPv4 с форой `250 мс`) + общий `TLS 1.3` PSK cache между WS и HTTP — убивает 21-секундные зависания на кривом IPv6.
-   - **Windows Sleep/Hibernate wall-clock jump detector** (`|SystemTime_delta - Instant_delta| > 15s` → немедленный `800 ms Ping` probe) — мгновенное оживание после сна ПК.
-   - **Zero-downtime `SIGHUP` hot-reload TLS-сертификатов (`ArcSwap<CertifiedKey>`)** + **`MOLO_MAX_CONNS` circuit breaker (`503`)** + **`/healthz` watchdog** — 100% uptime без разрыва 10 000 игроков и защита от Linux OOM-killer.
-   - **Local-First `0 мс` старт (`net-cache.json`) + `0 мс` Optimistic Send** — как TDLib: открыл лаунчер — чат уже на экране; нажал Enter — сообщение уже в ленте.
-   - **Эфемерный 1-RTT `Signal` (`0x0A`, 0 БД, 0 стейта на сервере)** — рельсы для мгновенных приглашений в группу и будущего коопа («игра вместе») без ломки протокола.
+План опирается на **подтверждённый read-only рентген живой установки Fallout: New Vegas SteamPCR** (`D:\SteamLibrary\steamapps\common\Fallout New Vegas enplczru\` и `D:\Документы\My Games\FalloutNV\`):
+- **`FalloutNV.exe` (`16 549 392 B`, `1.4.0.525`):** 32-битный x86 **без 4GB LAA** (`characteristics = 0x0102`, потолок 2 ГБ VAS), активный **SteamStub DRM** (секция `.bind`, `0x72000`), Direct3D 9 (`d3d9.dll`, `d3dx9_38.dll`), `DINPUT8.dll`, `bFull Screen=1`, тестовый GPU `Intel(R) UHD Graphics 730` (`igdumdim32.dll`, 8 HW threads).
+- **`D:\Документы\My Games\FalloutNV\` (кириллический путь на `D:`):**
+  - `Fallout.ini` (`20 020 B`) имеет атрибут **`READ-ONLY` (`-ar---`)**, содержит `bFull Screen=1`, **`fDefaultFOV=75.0000`** (ключа `fDefaultWorldFOV` нет!), `fDefault1stPersonFOV=55.0000`, `sIntroMovie=Fallout INTRO Vsk.bik`.
+  - `FalloutPrefs.ini` (`20 538 B`) также содержит `bFull Screen=1`, `iSize W=1280`, `iSize H=720`, `iPresentInterval=1`.
+  - `Saves\*.fos` (`3.6–4.6 МБ`): бинарный заголовок `FO3SAVEGAME` (`0x00..0xA7`, 153 байта **ДО** RGB24-скриншота!) содержит `playerName`, `playerTitle`, `playerLevel`, **живую локацию в Мохаве** (например, `"РЕПКОНН - офисы 1-го этажа"`) и `playtime` (`"005.07.51"`). Поле на `0x14` в `SteamPCR` содержит `"ENGLISH"`, хотя строки — в **`CP1251`** (а у польских/чешских игроков `enplczru` — **`CP1250`**!).
+- **`%LOCALAPPDATA%\FalloutNV\plugins.txt` (`516 B`):** содержит 20 строк (включая 9 отсутствующих DLC + `*_lang.esp`) при всего 2 реальных файлах в `Data\` (`FalloutNV.esm`, `FalloutNV_lang.esp`).
 
-### 0.1 Что осознанно НЕ добавили (защита от расплода багов)
-- **Никакой E2E-криптографии (Double Ratchet / Signal Protocol):** для публичного чата и игровых инвайтов это источник постоянных багов рассинхрона ключей.
-- **Никакого UDP / WebRTC / STUN / P2P-транспорта внутри `v0.3`:** в `v0.3` закладывается только чистый 1-RTT `Signal` (`kind = 4 CoopSignal`), поверх которого позже подключится транспорт коопа отдельным майлстоуном.
-- **Никаких Redis / Postgres / мульти-нодовых кластеров:** один монолитный Rust-бинарник на `1 vCPU / 1 GB RAM` держит `10 000+` онлайн без единой проблемы distributed consensus.
+### 0.1 Что берём из реального FNV в `v0.3`
+1. **Пассивный read-only парсер заголовка `.fos` (`fos.rs`, строго OPT-IN, `share_save_location: false` по умолчанию):**
+   - Открывает файл со стандартным `std::fs::File::open` (**`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`** — критично включать `DELETE`, чтобы никогда не блокировать атомарную замену `autosave.fos` / `quicksave.fos` движком Gamebryo!).
+   - Читает только первые `<= 4096 B` новейшего `*.fos` из `resolve_documents_dir()\My Games\FalloutNV\Saves\`, проверяет `FO3SAVEGAME`, `saveHeaderSize <= 4096`, `u16`-длины и разделители `|` (`0x7C`), дебаунсит `500 мс` после изменения `LastWriteTime` (ленивый опрос раз в 20 с только при `in_game`), игнорирует `*.bak`/`*.tmp`.
+   - **Кодировка (без ложного байтового `auto`-детекта!):** `CP1251`/`CP1250`/`CP1252` однобайтовые и валидны на одних и тех же байтах `0x80..=0xFF`, поэтому выбор детерминирован: по умолчанию определяется через локаль ОС `GetUserDefaultUILanguage()` (`RU/UK/BE/BG/SR -> CP1251`, `PL/CS/SK/HU -> CP1250`, остальные → `CP1252`) + явный ручной выбор в настройках. В `v0.3` показывается локально в карточке сессии (не раздувает `PresenceSnapshot`).
+2. **Разделение двух ортогональных инвариантов — запрет кражи фокуса vs `UiGate`:**
+   - **`allow_focus_change = !in_game || is_focused`:** абсолютный запрет `window.show()`, `set_focus()`, `unminimize()` и нативных попапов, пока запущен `FalloutNV.exe` (даже если лаунчер открыт на 2-м мониторе! Иначе `D3DERR_DEVICELOST` → чёрный экран/вылет FNV).
+   - **`UiGate::{Focused, VisibleUnfocused, Hidden}`:** режим `Hidden` (`0` `app.emit`/с) включается при `is_minimized || !is_visible || (in_game && !is_focused && is_occluded_by_game_window)` (проверка перекрытия через `MonitorFromWindow` + `GetWindowRect` окна FNV). Если лаунчер открыт на **2-м мониторе** или рядом с оконным FNV (`bFull Screen=0`), работает `VisibleUnfocused` (коалесцированный `500 мс` батч, строго `0` вызовов фокуса!).
+3. **Pre-`v0.3` hardening реальных стыков `v0.2` (Фаза 0B):**
+   - `ini.rs`:
+     - Возвращать `is_readonly: bool` (раздельно отслеживать `was_ini_readonly` и `was_prefs_readonly`). НЕ снимать `ReadOnly` молча — только по явному действию пользователя снимать `FILE_ATTRIBUTE_READONLY` перед `MoveFileExW` **как в `save_game_ini_in_dir`, так и в `restore_ini_backup_in_dir`**!
+     - При ошибке записи второго файла (`FalloutPrefs.ini`) выполнять **полный откат** в обеих операциях (save **и** restore): восстановить `Fallout.ini` из бэкапа и вернуть исходные атрибуты `was_ini_readonly` / `was_prefs_readonly`.
+     - В `parse_settings` добавить fallback `fDefaultWorldFOV -> fDefaultFOV`, синхронизировать `fDefaultFOV` + `fDefaultWorldFOV` и `bFull Screen` в обоих INI, **запретить создание обрубка с нуля для ОБОИХ файлов (`Fallout.ini` и `FalloutPrefs.ini`)**, сохранить флаг BOM и регистр ключа (обновив старые тесты `ini.rs:472` и `ini.rs:495`), валидировать ID в `list_ini_backups_in_dir`, живьём проверить `bPlayAudioInBackground` на `1.4.0.525`.
+   - `plugins.rs`: вычислять `load_order_index` только для файлов, реально существующих в `Data\`.
+   - `config.rs`: `#[serde(default)]` на все поля `LauncherConfig` и `SocialProfileConfig`, переиспользовать `molo_net_proto::sanitize::validate_callsign`.
+   - `lib.rs` / `AppState`: `tauri-plugin-single-instance` регистрируется **ПЕРВЫМ** в `tauri::Builder::default()` (его sync callback читает lock-free `in_game: Arc<AtomicBool>`, НЕ `blocking_lock()` на Tokio `Mutex`, и НЕ зовёт `show()`/`set_focus()` при `in_game`!), `config_mu: std::sync::Mutex<()>`, `RunEvent::ExitRequested` с 3-состоянием **`AtomicU8` (`Running = 0 / CleaningUp = 1 / ReadyToExit = 2`)** и hard timeout `2 с` на shutdown-задачу (`Close(1000)` + flush `net-cache.json` + drop `OsWatcher`).
+   - `CompanionsView.tsx`: убрать UTF-16 `maxLength={24}` → валидировать `[...val].length <= 24`; `useSocialPreview.ts` / `useSocial.ts`: при `!share_game_activity` локальный статус тоже честно отражает скрытие активности.
 
-### 0.2 Ненарушимые правила (`GEMINI.md`) и жёсткие SLO
-- **ZERO Bethesda Assets** (`tools/verify-legal.ps1`), **ZERO записей в папку игры**, **ZERO Steam Auth / `steam_appid.txt`**, равная поддержка `SteamPCR (22490)`, `SteamWW (22380)`, `GOG`, `Epic` и 0-DLC сборок.
-- **Zero-ms Offline Fallback:** при `net_enabled = false`, пустом URL или мёртвом сервере/DNS — `0` сокетов, `0` DNS, запуск FNV за `0 мс` сетевых ожиданий.
+### 0.2 От чего ЖЁСТКО отказываемся в `v0.3`
+1. Никакого сетевого кода / TLS / сокетов внутри `MoLo.Core.dll` (32-bit `0x0102` 2 ГБ VAS + `.bind` SteamStub).
+2. Никакого D3D9-оверлея / ImGui поверх Exclusive Fullscreen до `M2`.
+3. Никакого P2P / UDP / WebRTC / синхронизации мира в `v0.3` (только 1-RTT `Signal` `kind = 4 CoopSignal <= 512 B`).
+4. Никакой пересылки `3.6–4.6 МБ` `.fos` сейвов через `molo-chat-server` на 1 GB VPS.
+5. Никакого парсинга RAM Gamebryo ради локации/имени.
+6. Никакого автопатчинга `FalloutNV.exe` (4GB LAA), записи `steam_appid.txt` или модификации папки игры (`GEMINI.md`).
+7. Никакого молчаливого `bUseThreadedAI=1`.
+8. Никакой E2E Double Ratchet криптографии, WebSocket внутри WebView2, Redis, Postgres и кластеров.
+
+### 0.3 Ненарушимые правила и честные SLO
+- **ZERO Bethesda Assets** (`tools/verify-legal.ps1`), **ZERO записей в папку игры**, **ZERO Steam Auth**, равная поддержка `SteamPCR`, `SteamWW`, `GOG`, `Epic` и 0-DLC.
+- **Zero-ms Offline Fallback:** при `net_enabled = false`, `server_url: None` или мёртвом сервере/DNS — `0` сокетов, `0` DNS, запуск FNV за `0 мс` сетевых ожиданий.
 
 | Метрика | Жёсткий порог (Hard Gate) |
 |---|---|
-| Открытие UI / отправка сообщения (Optimistic Local-First) | **`0 мс`** (кэш 100 сообщений + мгновенный «часики» → «галочка») |
+| Открытие UI / отправка сообщения (Optimistic Local-First) | **`0 мс`** (кэш 100 сообщений + «часики» → «галочка») |
 | Реконнект после обрыва / смены Wi-Fi / сна Windows | **`< 200–400 мс` (p95)** (`0` лишних RTT при `<= 16` пропущенных) |
 | Доставка приглашений / `Signal` онлайн-игроку | **`1 RTT` (~30–60 мс)** |
-| Целостность ленты чата | **`0` дыр, `0` дублей** |
-| Клиентская RAM / CPU в фоне во время игры в FNV (`Hidden`) | **`<= 2 МБ` RAM, `< 0.1%` CPU, `0` `app.emit`/с** |
-| Размер future одной WS-задачи (`conn`) | **`<= 4096 Б`** (unit-тест `std::mem::size_of_val`) |
-| Ёмкость 1 VPS (`1 vCPU / 1 GB RAM`, ~\$4–6/мес) | **`5 000–10 000+` онлайн, `<= 450 МБ` user RSS + kernel `sk_buff`** |
-| Шторм 10 000 клиентов (`SIGTERM`/`SIGKILL`) и ротация TLS | `0` OOM, `0` дублей, **`0` разрывов при `SIGHUP` смене TLS-сертификата** |
+| Целостность ленты чата | **`0` дыр, `0` дублей** (в штатном режиме и при read-only `degraded_enospc`; асинхронная очередь SQLite WAL `<= 1024` сообщений при внезапном `SIGKILL`/физическом `ENOSPC` разрешается ротацией `server_epoch` без повторного использования `seq`) |
+| Клиентская RAM / CPU в фоне во время игры в FNV (`Hidden`) | **`<= 2 МБ` RAM, `< 0.1%` CPU, `0` `app.emit`/с (`net:*` И `bridge:*`!)** |
+| Размер future одной WS-задачи (`conn`, ровно 1 задача на сокет) | **`<= 4096 Б`** (unit-тест `std::mem::size_of_val`) |
+| Ёмкость 1 VPS (`1 vCPU / 1 GB RAM`, ~\$4–6/мес) | **`MOLO_MAX_CONNS = 8 000` (цель до `10 000`), честный RSS + kernel `sk_buff` `<= 550–700 МБ` / `1024 МБ`** |
+| Шторм реконнекта (`SIGTERM`/`SIGKILL`) и ротация TLS | `0` OOM, `0` дублей, **`0` разрывов при смене TLS-сертификата** |
 
 ---
 
@@ -48,10 +69,10 @@
 ╠══════════════════════════════════════════════════════════════════════════════════╣
 ║                                                                                  ║
 ║   [ БЛОК 1: WIRE CONTRACT ]  shared/molo-net-proto  (#![forbid(unsafe_code)])    ║
-║   Единственный источник правды: 10 WS опкодов + 4 REST DTO + Close Codes +       ║
-║   Bidi/Control Sanitizer. Общий для Сервера, Клиента и Стресс-стенда.            ║
+║   Self-contained крейт (0 workspace=true): 10 WS опкодов + 5 REST DTO +          ║
+║   34 B Token codec + Close Codes + Bidi/Control Sanitizer.                       ║
 ║          ▲                                                       ▲               ║
-║          │ (WSS TLS 1.3 / TCP 443 / Happy Eyeballs v2)           │               ║
+║          │ (WSS TLS 1.3 / TCP 443 / Happy Eyeballs v2 + Platform CA)             ║
 ║          ▼                                                       ▼               ║
 ║  ┌──────────────────────────────────────┐   ┌──────────────────────────────────┐ ║
 ║  │  [ БЛОК 2: MoLo Core Server ]        │   │  [ БЛОК 3: MoLo Client NetCore ] │ ║
@@ -60,200 +81,212 @@
 ║  │                                      │   │                                  │ ║
 ║  │  ┌────────────────────────────────┐  │   │  ┌────────────────────────────┐  │ ║
 ║  │  │ 2A. Edge & Shield (edge.rs)    │  │   │  │ 3A. Transport Engine       │  │ ║
-║  │  │  • TLS 1.3 + SIGHUP CertSwap   │  │   │  │  • Happy Eyeballs v2 (v6/4)│  │ ║
-║  │  │  • hyper 1.x REST + WS Upgrade │  │   │  │  • Shared TLS 1.3 PSK Cache│  │ ║
-║  │  │  • MOLO_MAX_CONNS (503 guard)  │  │   │  │  • <90-line RAII os_watch  │  │ ║
-║  │  │  • PoW 18b + HMAC-SHA256 (2kid)│  │   │  │  • Sleep-jump + 800ms Probe│  │ ║
-║  │  │  • Semaphore(256) + CGNAT IP   │  │   │  │  • Full Jitter + Drain     │  │ ║
+║  │  │  • TlsAcceptor::accept_with    │  │   │  │  • connect_tls_happy_eye-  │  │ ║
+║  │  │  • ArcSwap<CertifiedKey> swap  │  │   │  │    balls (WS + HTTP общ.)  │  │ ║
+║  │  │  • hyper 1.x (5 REST, hdr 5s,  │  │   │  │  • rustls-platform-verifier│  │ ║
+║  │  │    body 5s, keep_alive=false)  │  │   │  │    + extra_roots (test/dev)│  │ ║
+║  │  │  • 1-task cancel-safe WS       │  │   │  │  • <90-line RAII os_watch  │  │ ║
+║  │  │    (no auto_pong/close, 4096B) │  │   │  │    (catch_unwind + 2 Arcs) │  │ ║
+║  │  │  • MOLO_MAX_CONNS=8000 (all)   │  │   │  │  • Sleep-jump + dyn probe  │  │ ║
+║  │  │  • to_canonical() + 34 B HMAC  │  │   │  │  • Full Jitter + Drain     │  │ ║
 ║  │  └──────────────┬─────────────────┘  │   │  └─────────────┬──────────────┘  │ ║
 ║  │                 ▼                    │   │                ▼                 │ ║
 ║  │  ┌────────────────────────────────┐  │   │  ┌────────────────────────────┐  │ ║
 ║  │  │ 2B. Realtime Hub (hub.rs)      │  │   │  │ 3B. Local-First Engine     │  │ ║
-║  │  │  • RAII SessionGuard (0 утечек)│  │   │  │  • net-cache.json (0ms UI) │  │ ║
-║  │  │  • 16-Shard Broadcast (mpsc 32)│  │   │  │  • Optimistic Outbox(120s) │  │ ║
-║  │  │  • Ring 1024 + <=16 Inline     │  │   │  │  • pending_live(64) merge  │  │ ║
-║  │  │  • 1-RTT Signal (Invites/Coop) │  │   │  │  • Signal + ignore_list    │  │ ║
-║  │  │  • PeerRegistry + 5s Snapshot  │  │   │  │  • UiGate (Hidden=0 emit)  │  │ ║
-║  │  └──────────────┬─────────────────┘  │   │  └─────────────┬──────────────┘  │ ║
-║  │                 ▼                    │   │                │ Tauri IPC       │ ║
-║  │  ┌────────────────────────────────┐  │   │                ▼ (ipc.localhost) │ ║
-║  │  │ 2C. Storage Vault (vault.rs)   │  │   │  ┌────────────────────────────┐  │ ║
-║  │  │  • OS Thread SQLite WAL        │  │   │  │ 3C. Thin UI Surface        │  │ ║
-║  │  │  • try_send + ENOSPC Degraded  │  │   │  │  • useSocial.ts + theme.css│  │ ║
-║  │  │  • 5-min Dedup Warm-Load       │  │   │  │  • Virtualized Chat/Peers  │  │ ║
-║  │  │  • Hourly 50k Pruning          │  │   │  │  • Invite Toast + Offline  │  │ ║
-║  │  │  • 127.0.0.1:9100 /metrics+/hz │  │   │  └────────────────────────────┘  │ ║
-║  │  └────────────────────────────────┘  │   │                                  │ ║
+║  │  │  • Strict lock order:          │  │   │  │  • net-cache.json (0ms UI) │  │ ║
+║  │  │    bcast -> Core -> shard[i]   │  │   │  │  • CSPRNG Outbox (120s)    │  │ ║
+║  │  │  • RAII SessionGuard           │  │   │  │  • pending_live(64) + epoch│  │ ║
+║  │  │  • Priority-CAS close_code     │  │   │  │  • Signal + ignore_list    │  │ ║
+║  │  │  • Dedup(before RL, per-peer)  │  │   │  │  • .fos opt-in (SHARE_DEL) │  │ ║
+║  │  │  • Signal RL (never 4408 vict!)│  │   │  │  • UiGate (in_game&!focus) │  │ ║
+║  │  │  • PeerRegistry + 5s Snapshot  │  │   │  └─────────────┬──────────────┘  │ ║
+║  │  └──────────────┬─────────────────┘  │   │                │ Tauri IPC       │ ║
+║  │                 ▼                    │   │                ▼ (ipc.localhost) │ ║
+║  │  ┌────────────────────────────────┐  │   │  ┌────────────────────────────┐  │ ║
+║  │  │ 2C. Storage Vault (vault.rs)   │  │   │  │ 3C. Thin UI Surface        │  │ ║
+║  │  │  • OS Writer SQLite WAL        │  │   │  │  • useSocial + useBridge   │  │ ║
+║  │  │  • 4 Read-Only Conns (Sem 4)   │  │   │  │    (state_rev resync!)     │  │ ║
+║  │  │  • Persistent bans & revokes   │  │   │  │  • Virtualized Chat/Peers  │  │ ║
+║  │  │  • clean_shutdown + epoch kick │  │   │  │  • Invite Toast (no focus!)│  │ ║
+║  │  │  • 127.0.0.1:9100 /metrics+/hz │  │   │  │  • Offline + RO INI dialog │  │ ║
+║  │  └────────────────────────────────┘  │   │  └────────────────────────────┘  │ ║
 ║  └──────────────────────────────────────┘   └──────────────────────────────────┘ ║
 ║                                                                                  ║
-║   [ БЛОК 4: PROVING GROUND ]  services/molo-net-loadgen + live_pcr_smoke         ║
-║   10k TLS+WS (127.0.0.1..4), SIGTERM/SIGKILL, 50 slow consumers, ACK-drop +      ║
-║   restart dedup, Signal 1-RTT, Windows net switch, 601/601 Steam PCR intact!     ║
+║   [ БЛОК 4: PROVING GROUND ]  services/molo-net-loadgen + tools/build-net.ps1    ║
+║   VS18 CMAKE + AWS_LC_SYS_PREBUILT_NASM=1; 8k–10k TLS+WS (127.0.0.1..4),         ║
+║   SIGTERM/SIGKILL, 50 slow, Signal DoS test, Windows net switch, 601/601 FNV!    ║
 ╚══════════════════════════════════════════════════════════════════════════════════╝
 ```
 
-> **Изоляция Cargo Workspace:** `apps/launcher/src-tauri/Cargo.toml` остаётся **самостоятельным** (path-зависимость `molo-net-proto = { path = "../../../shared/molo-net-proto" }`), а сервер и стенд объединены в `services/Cargo.toml` (`members = ["../shared/molo-net-proto", "molo-chat-server", "molo-net-loadgen"]`) — пути `tools/build.ps1`, `molo-launcher.exe` и `VERIFIED_NO_CFG_DEV` остаются на 100% нетронутыми.
+> **Изоляция Cargo Workspace и сборка на Windows 11:** `shared/molo-net-proto` — 100% self-contained (0 `workspace = true`). `apps/launcher/src-tauri/Cargo.toml` подключает его по пути `../../../shared/molo-net-proto`, а сервер и стенд живут в `services/Cargo.toml`. Скрипт **`tools/build-net.ps1`** создаётся в **Фазе 0** и обязательно выставляет `CMAKE` на VS18 CMake (`C:\Program Files\Microsoft Visual Studio\18\...\cmake.exe`, обход Strawberry Perl `cmake`!) и `AWS_LC_SYS_PREBUILT_NASM=1` (или фичу `prebuilt-nasm` для `aws-lc-rs`).
 
 ---
 
-## 2. Блок 1 — Канонический Wire-протокол `MoLo Net v1` (10 WS опкодов + 4 REST роута)
+## 2. Блок 1 — Канонический Wire-протокол `MoLo Net v1` (10 WS опкодов + 5 REST роутов)
 
-### 2.1 Транспорт, REST и WS на одном `:443`
-- **Протокол:** `TCP 443`, `WSS` поверх `TLS 1.3`, `ALPN: ["http/1.1"]`, `TCP_NODELAY = true`.
-- **TLS 1.3 + Zero-Downtime Cert Swap:** строго `ECDSA P-256` или `Ed25519` (без `RSA`); `rustls::crypto::aws_lc_rs` + `Ticketer::new()` (авто-ротация STEK ~6 ч) + кастомный `ResolvesServerCert` на `ArcSwap<CertifiedKey>`. Единый кроссплатформенный `cert_store.reload_from_disk()` триггерится через: `#[cfg(unix)] SIGHUP`, hourly `mtime`-проверку и localhost `POST http://127.0.0.1:9100/reload-tls` — **0 разорванных соединений** и 100% компиляция/тестирование на Windows 11 и Linux!
-- **4 REST-роута (`hyper` 1.x `http1`, `max_buf_size(8192)`, `MAX_HTTP_BODY_BYTES = 1024`, `MAX_HTTP_HEADERS = 24`, idle/read `5 с`):**
-  1. `GET /v1/challenge` — публичный (IP rate-limited), stateless HMAC challenge `(challenge_id, ts_sec, difficulty, mac)`.
-  2. `POST /v1/token` — проверка PoW + anti-replay (`body <= 1024 B`) → 40-байтный HMAC-SHA256 токен + `peer_id`.
-  3. `GET /v1/channels/{id}/messages` — **требует `Authorization: Bearer <token>`** (проверка HMAC + `revocation_set` ~200 нс, `0` БД) + per-peer bucket (`burst 5, 1/2s`) + **`Semaphore(4)`** на чтение SQLite. Ровно **3 взаимоисключающих режима** (`after` + `before` вместе → `400 Bad Request`):
-     - `?limit=50` (без `after`/`before`) — последние `<= 50` сообщений канала (первый вход / смена `server_epoch`);
-     - `?after={seq}&limit=50` — догон `seq > after`; если `after + 1 < earliest_seq` или `head_seq - after > 50`, сразу возвращает `gap_dropped` + свежий хвост `50` сообщений;
+### 2.1 Точный формат 34-байтного токена и 5 REST-роутов на `:443`
+- **Бинарный токен (`34 байта`, little-endian):**
+  - `ver: u8 = 1` (1 B) + `peer_id: u64 LE` (8 B, CSPRNG non-zero) + `issued_at: u32 LE` (4 B, Unix sec; проверяется `issued_at <= server_now + 60`) + `exp: u32 LE` (4 B, Unix sec; проверяется `exp > server_now && exp <= issued_at + MAX_TTL_SEC`) + `kid: u8` (1 B; таблица до 4 ключей из `MOLO_TOKEN_KEYS_FILE` / env, grace-период смены ключа `>= 2 × TTL`) + `mac: [u8; 16]` (16 B; усечённый `HMAC-SHA256(key[kid], bytes[0..18])`, проверка строго constant-time `hmac::Mac::verify_slice`).
+  - **На проводе:** сырые 34 B в WS `Hello.token`; **Base64URL без padding (46 ASCII-символов)** в `Authorization: Bearer <token>`.
+- **TLS 1.3 + Zero-Downtime Cert Swap:** `ECDSA P-256` или `Ed25519`; `rustls::crypto::aws_lc_rs` + `Ticketer::new()`; `ServerConfig::max_fragment_size` (проверить в Фазе 2 на полной цепочке сертификатов и burst `Welcome + 16 × 1.5 KB`) + `TlsAcceptor::accept_with(|c| c.set_buffer_limit(Some(8192)))` (8 КБ достаточно для TLS 1.3 записи `4118 B` и burst `Welcome`, сохраняя жёсткий потолок RAM!). Горячая смена через `ArcSwap<CertifiedKey>` (`cert_store.reload_from_disk()`): `#[cfg(unix)] SIGHUP`, hourly `mtime`, и `POST http://127.0.0.1:9100/reload-tls` (`X-MoLo-Admin-Token`).
+- **5 REST-роутов (`hyper` 1.x `http1`: обязательно `.timer(hyper_util::rt::TokioTimer::new())` рядом с `.header_read_timeout(5s)` — без таймера `hyper 1.x` паникует в runtime!; `.keep_alive(false)` на REST против squatting на `MOLO_MAX_CONNS`; `.serve_connection(io, svc).with_upgrades()` для WS; `max_buf_size(8192)`, `MAX_HTTP_BODY_BYTES = 1024`, `MAX_HTTP_HEADERS = 24`, `tokio::time::timeout(5s, Limited::new(body, 1024).collect())`):**
+  1. `GET /v1/challenge` — публичный (IP rate-limited, проверяет `ip_bans`), stateless HMAC challenge `(challenge_id: u64, ts_sec: u32, difficulty: u8, mac: [u8; 16])` с **domain-separated HMAC ключом/префиксом `"molo-pow-v1:"`** (отдельным от ключа `34 B` токена!), жёстким `CHALLENGE_TTL_SEC = 60` (`ts_sec <= server_now + 5`) и допустимым диапазоном `difficulty` строго `18..=24`.
+  2. `POST /v1/token` — проверяет `ip_bans`, `CHALLENGE_TTL_SEC`, `18..=24`, PoW по подписанному `challenge.difficulty` под `Semaphore(4)` + anti-replay → новый `34 B` токен + `peer_id`.
+  3. `POST /v1/token/refresh` — **требует действующий `Bearer`**, проверяет `ip_bans` → **сначала валидирует подпись HMAC `Bearer` (`verify_slice`), `issued_at <= server_now + 60`, `exp > server_now` и `revocation_set` (невалидные/неавторизованные запросы уходят в отдельный маленький unauth-fail IP-throttle с `401` и НЕ расходуют CGNAT-квоту соседей!)** → только после успешной проверки **сначала проверяет `per-peer` (`burst 2, refill 1 / час`), и ТОЛЬКО при успехе — `per-IP` (`burst 12..24, refill 1 / 60s`), не списывая/возвращая токен `per-peer` при отказе `per-IP`** (чтобы один скомпрометированный валидный токен за CGNAT не сжёг квоту соседей, а честный пир при пиковом `429` от `per-IP` не терял часовую попытку!) → перевыпускает свежий `34 B` токен с **тем же `peer_id`** (если токен уже истёк и клиент упал в `POST /v1/token`, UI честно уведомляет о смене сетевого идентификатора).
+  4. `GET /v1/channels/{id}/messages` — **требует `Bearer`**, проверяет `revocation_set` и `ip_bans`, per-peer bucket (`burst 5, 1/2s`), `limit` строго `1..=50` (иначе `400`), `Semaphore(4)` на пул 4 read-only SQLite соединений. Возвращает `{ server_epoch, head_seq, earliest_seq, gap_dropped, items }`. В degraded `ENOSPC` режиме запросы ниже `ram_earliest_seq` возвращают **`503 Retry-After`**. **3 взаимоисключающих режима** (`after` + `before` вместе → `400`; неизвестный `channel_id` → `404`):
+     - `?limit=50` — свежий хвост `<= 50`;
+     - `?after={seq}&limit=50` — догон строго **`seq > after`** (`after.saturating_add(1)`; **НИКОГДА не возвращать строки `<= after`!**): при `after >= head_seq` → `gap_dropped: false, items: []`; при `after + 1 < earliest_seq` или `head_seq - after > 50` → `gap_dropped: true` + свежие `<= limit` строк строго с `seq > after` (если `max_available_seq <= after`, например сразу после `ENOSPC`/`SIGKILL` скачка эпохи с пустым RAM ring — возвращать **`gap_dropped: true, items: [], head_seq, earliest_seq`**);
      - `?before={seq}&limit=50` — ленивая подгрузка архива вверх (`seq < before`).
-  4. `GET /v1/presence?edition={e}&in_game={b}&page={p}&limit=30` — **требует `Authorization: Bearer <token>`** + per-peer bucket (`burst 3, 1/5s`), читает закешированный `Arc<PresenceSnapshot>` (пересобирается 1 тикером раз в `5 с`), возвращает `{ total_online, in_game, page, next_page, items }`.
-- **WS Upgrade (`GET /v1/ws`):** `fastwebsockets::upgrade::upgrade` + `hyper::upgrade::on(req)` → освобождает буферы `hyper` и передаёт чистый `TokioIo<TlsStream<TcpStream>>` в `fastwebsockets::WebSocket` (`set_max_message_size(4096)`, `set_auto_pong(true)`).
+  5. `GET /v1/presence?edition={u8}&in_game={0|1}&page={u32}&limit={1..=30}` — **требует `Bearer`**, проверяет `revocation_set` и `ip_bans`, per-peer bucket (`burst 3, 1/5s`), читает `Arc<PresenceSnapshot>`. Возвращает `{ total_online, in_game, page, next_page, items: Vec<PeerEntry> }`, где `PeerEntry = { peer_id, callsign, edition: u8, in_game: bool, allow_invites: bool }`.
 
-### 2.2 Формат фрейма, лимиты и санитайзер (`shared/molo-net-proto`)
-```text
-Byte 0:   [ version: 2 bits (0b01) | opcode: 6 bits (0x01..0x3F) ]
-Byte 1..: MessagePack tuple payload (rmp_serde) или fixed little-endian (Ping/Pong)
-```
-- `MAX_WS_FRAME_BYTES = 4096`, `MAX_WS_MESSAGE_BYTES = 4096`
-- `MAX_CHAT_BODY_CHARS = 280` / `MAX_CHAT_BODY_BYTES = 1024`
-- `MAX_SIGNAL_PAYLOAD_BYTES = 512`, `MAX_CALLSIGN_CHARS = 24` (минимум 2) / `96 B`
-- `sanitize.rs`: запрет control chars, Bidi-override (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E/F`, `U+061C`), zero-width (`U+200B..=U+200D`, `U+FEFF`), `<= 2` combining marks подряд.
+### 2.2 1-Task Cancel-Safe WS (`fastwebsockets`), Write-Timeout и лимиты (`<= 4096 B`)
+- **Ровно 1 задача на WS-сокет (без гонок, без `E0499`, без зависаний на slow-reader и без порчи потока):**
+  - **Путь A (`fastwebsockets = { version = "0.10", features = ["upgrade", "unstable-split"] }`):** `let (resp, fut) = fastwebsockets::upgrade::upgrade(&mut req)?;` → внутри задачи `let mut ws = tokio::time::timeout(Duration::from_secs(5), fut).await??;` → выставить настройки на `ws` **до** split: **`ws.set_auto_pong(false)`**, **`ws.set_auto_close(false)`**, **`ws.set_max_message_size(4096)`**, **`ws.set_writev(false)`** → `let (mut ws_read, mut ws_write) = ws.split(tokio::io::split);`.
+  - **Двойной цикл (чистый borrow-checker без `E0499`):** внешний `loop` создаёт `let read_fut = ws_read.read_frame(&mut noop_send); tokio::pin!(read_fut);`; внутренний `loop` крутит `tokio::select!` между `&mut read_fut`, `rx.recv()`, `close_notify.notified()` и `idle_timer`, делая `break` во внешний цикл **только** когда `read_fut` завершился.
+  - **Cancel-safe хелпер `write_frame_checked(&mut ws_write, frame, &close_notify, &close_code) -> WriteOutcome { Written, CloseRequested, HardDrop }` (используется для КАЖДОЙ записи, включая шаг 3 `Welcome + inline_frames`!):**
+    1. Перед началом записи проверять `if close_code.load(Ordering::Acquire) != 0 { return CloseRequested; }` (исключает потерю permit `Notify::notify_one()` и пропускает хвост `inline_frames`).
+    2. Пинить объединённый async-блок **`write_fut = async { ws_write.write_frame(frame).await?; ws_write.flush().await }`** (`fastwebsockets 0.10` `WriteHalf::write_frame` вызывает только `write_all` без `flush()`, а `tokio_rustls::TlsStream::poll_write` при транзитном `Poll::Pending` может буферизовать шифротекст до `poll_flush()`, подвешивая одиночные `Welcome`/`Ack`/`Pong`/`LiveMsg`!) и `write_deadline = sleep(5 s)` в `tokio::select!`:
+       - `res = &mut write_fut` → `Ok(())` ⇒ `Written`, `Err(_)` ⇒ `HardDrop`;
+       - `_ = &mut write_deadline` (`5 с`) ⇒ **`HardDrop`** (немедленный drop TCP **БЕЗ** вызова `send_close_with_timeout`, т.к. `write_frame`/`flush` не cancel-safe и поток может быть на середине кадра!);
+       - `_ = close_notify.notified()` → **НЕ** дропать `write_fut` мгновенно! Дать ему короткое **`500 ms` grace-окно** (`tokio::time::timeout(500 ms, &mut write_fut)`): при `Ok(Ok(()))` (живой клиент дописывает и сбрасывает буфер за `< 1 мс`) вернуть **`CloseRequested`** → вызывающий код немедленно делает `break` из цикла `Welcome + inline_frames` / основного цикла и зовёт `send_close_with_timeout` на **чистой границе кадра** (0 порчи потока, 0 `4409` ping-pong шторма!); при истечении `500 ms` или I/O-ошибке на записи либо `flush()` ⇒ **`HardDrop`** (немедленный drop TCP **без** `Frame::close`, `SessionGuard::drop` освобождает ресурсы).
+  - Немедленный отказ `4400` на `OpCode::Text`, `OpCode::Continuation` и `fin == false`; ручной rate-limit RFC 6455 control `Ping (0x9)` (`<= 1 / 5s`, иначе `4429`).
+- **Заголовок Binary Frame:** `Byte 0 = [ version: 2b (0b01) | opcode: 6b (0x01..0x3F) ]`.
+- **Лимиты:** `MAX_WS_FRAME_BYTES = 4096`, `MAX_WS_MESSAGE_BYTES = 4096`, `MAX_CHAT_BODY_CHARS = 280` **И** `MAX_CHAT_BODY_BYTES = 1024`, `MAX_SIGNAL_PAYLOAD_BYTES = 512`, `MAX_CALLSIGN_CHARS = 24` (`2..=24` scalar values) / `96 B`.
+- **`sanitize.rs`:** запрет control chars, Bidi overrides (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E/F`, `U+061C`), zero-width (`U+200B..=U+200D`, `U+FEFF`), `<= 2` combining marks подряд, `!trimmed_after_strip.is_empty()`. URL-фильтр (`<= 1` URL): строгий матчер `http:// | https:// | www. | t.me/ | discord.gg/`.
 
 ### 2.3 Все 10 WS опкодов (`0x01..0x0A`)
 
-| Opcode | Напр. | Фрейм | Поля | Назначение |
+| Opcode | Напр. | Фрейм | Поля (на проводе: `+1 B` заголовок) | Назначение |
 |---|---|---|---|---|
-| `0x01` | C → S | `Hello` | `(proto_v: u8, token: Bytes, callsign: String, edition: u8, in_game: bool, channel_id: u16, last_applied_seq: u64)` | Первый обязательный фрейм после Upgrade (дедлайн `5 с`) |
-| `0x02` | S → C | `Welcome` | `(session_id: u64, peer_id: u64, server_epoch: u64, server_ts_ms: u64, head_seq: u64, earliest_seq: u64, inline_count: u8, online_total: u32, in_game_total: u32, heartbeat_s: u16, token_refresh_recommended: bool)` | Всегда `~80 B`! `server_epoch` (из SQLite `meta`) + `server_ts_ms` (`clock_offset_ms`) + `inline_count` в `0..=16` |
-| `0x03` | C → S | `SendMsg` | `(channel_id: u16, client_msg_id: u64, body: String)` | Идемпотентная отправка сообщения |
-| `0x04` | S → C | `Ack` | `(ack_kind: u8 /* 0=Chat, 1=Signal */, ref_id: u64 /* client_msg_id | signal_id */, seq: u64, ts_ms: u64, status: u8)` | Единый приватный ACK (`0=Ok/Delivered, 1=Dedup, 2=RateLimited, 3=Rejected/Offline`) |
-| `0x05` | S → C | `LiveMsg` | `(channel_id: u16, seq: u64, author_id: u64, callsign: String, edition: u8, ts_ms: u64, body: String)` | Broadcast `Arc<Bytes>` (`<= 1500 B`, без `client_msg_id`) |
-| `0x06` | C → S | `SetActivity` | `(callsign: String, edition: u8, in_game: bool)` | Смена позывного / статуса игры (rate-limited) |
-| `0x07` | S → C | `Drain` | `(reconnect_min_ms: u32, reconnect_max_ms: u32)` | Управляемый джиттер при плановом рестарте |
-| `0x08` | C → S | `Ping` | `(nonce: u32)` (4B fixed, строго `C → S`) | Piggybacked keepalive + active `800 ms` probe |
-| `0x09` | S → C | `Pong` | `(nonce: u32, online_total: u32, in_game_total: u32)` (12B fixed, строго `S → C`) | Ответ на `Ping` + свежие счётчики онлайна бесплатно! |
-| `0x0A` | C ↔ S | `Signal` | `(signal_id: u64, target_peer_id: u64, from_peer_id: u64, from_callsign: String, from_edition: u8, kind: u8, payload: Bytes /* <=512 B */, ts_ms: u64)` | **1-RTT эфемерные приглашения и кооп-сигналинг** (0 БД, 0 стейта на сервере!) |
+| `0x01` | C → S | `Hello` | `(proto_v: u8, token: [u8; 34], callsign: String, edition: u8, in_game: bool, allow_invites: bool, channel_id: u16, last_applied_seq: u64)` | Первый обязательный фрейм после Upgrade (`5 с`) |
+| `0x02` | S → C | `Welcome` | `(session_id: u64, peer_id: u64, server_epoch: u64, server_ts_ms: u64, head_seq: u64, earliest_seq: u64, inline_count: u8, online_total: u32, in_game_total: u32, heartbeat_s: u16, token_refresh_recommended: bool)` | Всегда `~80 B`. При `last_applied_seq > head_seq` или `head_seq.saturating_sub(last_applied_seq) > 16` строго **`inline_count = 0`**! |
+| `0x03` | C → S | `SendMsg` | `(channel_id: u16, client_msg_id: u64, body: String)` | Идемпотентная отправка (`client_msg_id` = CSPRNG non-zero `u64`) |
+| `0x04` | S → C | `Ack` | `(ack_kind: u8 /* 0=Chat, 1=Signal, 2=Activity */, ref_id: u64, seq: u64, ts_ms: u64, status: u8)` | Приватный ACK (`0=Ok/Delivered, 1=Dedup, 2=RateLimited, 3=Rejected/Offline`). Мягкие отказы шлют `Ack(3)`, НЕ `4400`! |
+| `0x05` | S → C | `LiveMsg` | `(channel_id: u16, seq: u64, author_id: u64, callsign: String, edition: u8, ts_ms: u64, body: String)` | Broadcast `Arc<Bytes>` (`<= 1500 B`) |
+| `0x06` | C → S | `SetActivity` | `(req_id: u64, callsign: String, edition: u8, in_game: bool, allow_invites: bool)` | Серверный лимит `burst 2, 1/3s`, отвечает `Ack(ack_kind=2)` |
+| `0x07` | S → C | `Drain` | `(reconnect_min_ms: u32, reconnect_max_ms: u32)` | Управляемый джиттер (по умолчанию **`500..10_000 ms`** — вмещает `24..32` клиентов за одним CGNAT в `new_conn_rate_per_ip`) при плановом `SIGTERM` или `ENOSPC`-ротации эпохи; шлётся нативно из пути закрытия `Close(1001)` (мимо `mpsc(32)`) |
+| `0x08` | C → S | `Ping` | `(nonce: u32)` (`5 B` на проводе, строго `C → S`) | Серверный лимит `<= 1 / 5s` (иначе `4429`) |
+| `0x09` | S → C | `Pong` | `(nonce: u32, online_total: u32, in_game_total: u32)` (`13 B` на проводе, строго `S → C`) | Ответ на `Ping` + свежие счётчики онлайна |
+| `0x0A` | C → S / S → C | `SignalSend` / `SignalDeliver` | **C→S `SignalSend`:** `(signal_id: u64, target_peer_id: u64, kind: u8, payload: Bytes)`<br>**S→C `SignalDeliver`:** `(signal_id: u64, from_peer_id: u64, from_callsign: String, from_edition: u8, kind: u8, payload: Bytes, ts_ms: u64)` | Серверные лимиты: `PartyInvite` (`burst 2, 1/10s`), `CoopSignal` (`burst 5, 1/2s`) + per-`(sender, target)` cooldown `10 с`. Запрещён `self-signal`. **При полном `mpsc(32)` у жертвы — НИКОГДА не кикать жертву `4408`, а дропать сигнал и слать отправителю `Ack(ack_kind=1, status=RateLimited)`!** |
 
-**Коды `Signal.kind`:**
-- `1 = PartyInvite` (приглашение в группу / совместную игру)
-- `2 = PartyAccept` / `3 = PartyDecline`
-- `4 = CoopSignal` (зарезервировано под обмен кодом комнаты / кооп-хэндшейком в будущих версиях)
-Сервер **всегда** перезаписывает `from_peer_id`, `from_callsign` и `from_edition` из аутентифицированной записи в `PeerRegistry` (тост получателя сразу показывает «Рейнджер-6 (Steam PCR) зовёт в Мохаве» за 0 доп. запросов и без возможности спуфинга!), делает 1 lookup → `try_send` в `mpsc(32)` целевого `SessionId`, и отвечает отправителю `Ack(ack_kind=1, ref_id=signal_id, status=0|2|3)`. Per-session лимит: `burst = 3, refill = 1 / 5 s`. На клиенте: настройка `allow_invites: bool` + локальный `ignore_list`.
-
-### 2.4 WS Close Codes (`4400..4429`)
-- `4400 BadProtocol` — backoff от `attempt >= 3` (макс. 3 попытки → стоп).
-- `4401 TokenExpired` — перевыпустить токен через PoW (`<= 3`/час).
-- `4403 TokenRevoked` — **СТОП** авто-реконнектов, показать уведомление.
-- `4408 SlowConsumer` — Full Jitter реконнект + catchup.
-- `4409 ReplacedByNewSession` — **СТОП** авто-реконнектов + кнопка «Переподключиться вручную» (анти-пинг-понг двух открытых лаунчеров!).
-- `4426 UnsupportedProtoVersion` — **СТОП**, попросить обновить MoLo.
-- `4429 RateLimited` — Full Jitter backoff начиная с `attempt >= 3`.
+### 2.4 WS Close Codes (`1001`, `4400..4429`) и приоритетный `send_close_with_timeout`
+На **чистой границе кадра** (и **НИКОГДА** после `HardDrop` / оборванного `write_frame`!) сервер вызывает `send_close_with_timeout(code, reason)` в едином бюджете `500 ms`: при `code == 1001` сначала пишет `Frame::binary(Drain(min_ms, max_ms))`, затем `Frame::close(1001, b"drain")` + `ws_write.flush()`; для остальных кодов — `Frame::close(code, reason)` + `ws_write.flush()`.
+- `1001 GoingAway (Drain)` (клиент ждёт `rand(drain.min_ms..=drain.max_ms)` из предшествующего `Drain`, либо fallback Full Jitter `500..10_000 ms` если `Drain` не пришёл, и переподключается), `4400 BadProtocol`, `4401 TokenExpired`, `4403 TokenRevoked` (СТОП), `4408 SlowConsumer` (Full Jitter), `4409 ReplacedByNewSession` (СТОП + ручной reconnect), `4426 UnsupportedProtoVersion` (СТОП), `4429 RateLimited` (`attempt >= 3`).
 
 ---
 
 ## 3. Блок 2 — `MoLo Core Server` (1 бинарник, 3 вертикальных блока)
 
 ### 3.1 2A. Edge & Shield (`edge.rs`)
-- **Circuit Breaker `MOLO_MAX_CONNS` (по умолчанию `12 000`):** если лимит достигнут, новые коннекты получают быстрый `503 Service Unavailable` с `Retry-After` вместо того, чтобы вызвать Linux OOM-killer и уронить 10 000 живых игроков.
-- **Анти-Slowloris, CGNAT & Anti-Spoof IP:** `Semaphore(256)` на одновременные handshakes, таймауты `5 с` (TLS / Upgrade / `Hello`), idle `90 с`; `max_established_per_ip = 24..32`, `new_conn_rate_per_ip` (`burst 12, refill 2/s`), `/v1/token` (`burst 3, refill 1/10 мин`). **Политика `remote_ip`:** по умолчанию строго `peer_addr()` сокета (чужие `X-Forwarded-For` игнорируются!); `X-Forwarded-For` учитывается **только** при явном `MOLO_TRUSTED_PROXY_CIDR`.
-- **HMAC-SHA256 Auth + PoW:** challenge привязан к IP-префиксу (`/24` IPv4, `/48` IPv6), `MOLO_POW_BITS=18` + `60s` `used_challenges` anti-replay (`cap 65 536` → `409 Conflict`). Токен `40 B` (`peer_id` CSPRNG non-zero + `issued_at` + `exp` 14–30d + `kid` 0|1 + 16B HMAC-SHA256), проверка `~200 нс` только по серверным часам, `revocation_set` в RAM + SQLite `bans`.
-- **Per-session buckets:** `SendMsg` (`burst 5, 1/2s` + 8B нормализованный text-hash за `15 с` + `<= 1` URL), `SetActivity` (`burst 3, 1/10s`), `Signal` (`burst 3, 1/5s`).
-- **Бюджет задачи `conn`:** 1 `tokio::select!`, heap `BytesMut::with_capacity(512)` (`shrink_to(1024)`), unit-тест `size_of_val(&conn_future) <= 4096`, `rustls::ServerConnection::set_buffer_limit(Some(4096))`, `mpsc(32)` + `try_send()` + `4408 SlowConsumer`.
+- **Глобальный счётчик всех TCP-сокетов (`MOLO_MAX_CONNS = 8 000`):** учитывает HTTP + WS; при превышении `503 Retry-After` (при заполнении всех 8 000 слотов даже `4409`-переподключение может поймать `503` — приемлемый крайний случай защиты от OOM).
+- **Dual-Stack `to_canonical()` & CGNAT-лимиты:**
+  - **ВСЕГДА** вызывать `peer_ip.to_canonical()` перед извлечением префикса.
+  - По умолчанию `remote_ip` = строго `peer_addr()` (`X-Forwarded-For` только при явном `MOLO_TRUSTED_PROXY_CIDR`).
+  - `Semaphore(256)` handshakes, таймауты `5 с` (TLS / HTTP headers / HTTP body / Upgrade / `Hello`), idle `90 с`.
+  - `max_established_per_ip = 24..32` (обход для `4409`-замены разрешён **ТОЛЬКО** при совпадении пары **`(peer_id, canonical_ip)`**!), `new_conn_rate_per_ip` (`burst 12, refill 2/s`).
+  - `POST /v1/token`: `burst 12, refill 1 / 60s` на IPv4 `/32` + PoW `Semaphore(4)` + адаптивный `MOLO_POW_BITS` (`18 → 20 → 22`, сверка строго по `challenge.difficulty`) + ring-evicting per-second `used_challenges` с `checked_sub`.
+  - **Персистентные баны:** `revocation_set` (`peer_id`) и короткие баны подсети `/24` IPv4 (`/48` IPv6, TTL `1–24 ч`) хранятся в SQLite `vault.rs`, проверяются на **всех** 5 REST-роутах + WS `Hello`, а при отзыве `peer_id` сервер немедленно кикает его живую сессию кодом `4403 TokenRevoked` через `close_notify`.
 
 ### 3.2 2B. Realtime Hub (`hub.rs`)
-- **RAII `SessionGuard` (Correct-by-Construction):** регистрация сокета в `Hub` возвращает `SessionGuard`, который хранит `session_id`, `peer_id`, `ip_key`. При любом выходе из `conn` (нормальном, обрыве, `4408`, `4409`, даже при панике!) `Drop` гарантированно и атомарно: (1) удаляет `session_id` из `shards[sid & 15]`, (2) удаляет запись из `PeerRegistry` **только** если `active.session_id == self.sid`, (3) декрементит IP-счётчик и `active_conns`.
-- **Фиксированный allowlist каналов:** в `v0.3` ровно один публичный канал `CHANNEL_GENERAL = 0` (`MAX_CHANNELS <= 8` по конфигу). Любой неизвестный `channel_id` немедленно отклоняется (`4400` / `404`) — нулевой риск OOM от перебора `u16`.
-- **16 шардов подписчиков (`parking_lot::Mutex`, 0 `.await` под локом) + `ChannelCore`:** Subscribe вставляет в шард → снимает `head_seq`/`earliest_seq` + `<= 16` inline фреймов; Broadcast пишет в `ChannelCore` → обходит 16 шардов с `try_send`. Дыра и deadlock математически невозможны.
-- **`PeerRegistry` + 5-сек `PresenceCache`:** дубль `PeerId` вытесняет старый `SessionId` с `4409`. Один фоновый тикер раз в `5 с` строит неизменяемый `Arc<PresenceSnapshot>` — все `GET /v1/presence` читают его без локов на сокеты.
-- **1-RTT `Signal` роутер:** `PeerRegistry.get(target_peer_id)` → `shards[target_sid & 15].try_send(frame)` (~25 строк, 0 БД).
+- **Строгая глобальная иерархия локов (0 deadlock, 0 `.await` под локом!):**
+  - Вложенность разрешена **СТРОГО в одном направлении:** `broadcast_lock` → `ChannelCore` → одиночный `shards[i]`.
+  - `PeerRegistry` и `ip_counts` **НИКОГДА** не захватываются внутри `broadcast_lock` (и `broadcast_lock` никогда не берётся внутри `PeerRegistry` / `ip_counts`).
+- **Атомарный `Subscribe` под `broadcast_lock` (0 дыр, 0 дублей):**
+  1. Под `broadcast_lock` атомарно: запомнить `session_epoch = current_epoch`, вставить `(session_id, session_epoch, tx)` в `shards[sid & 15]` + снять `(head_seq, earliest_seq, inline_frames[0..=16])` из `ChannelCore` → сразу отпустить `broadcast_lock`.
+  2. Сразу после регистрации сессии в `PeerRegistry` повторно проверить `revocation_set` (закрывает микро-окно отзыва между `Hello` и вставкой в `PeerRegistry`: при попадании выставить `Priority-CAS(4403) + close_notify`), затем проверить `close_code.load(Acquire) != 0` — если уже вытеснили/отозвали, сразу `send_close_with_timeout` и выход.
+  3. Записать `Welcome` + `inline_frames` через `write_frame_checked` до входа в основной `select!` (`CloseRequested` → немедленный `break` + `send_close_with_timeout`; `HardDrop` → немедленный drop TCP).
+  4. В основном цикле при чтении `LiveMsg` из `mpsc(32)` пропускать кадры с `seq <= snapshot_head_seq`.
+- **Priority-CAS `close_code: Arc<AtomicU16>` + `close_notify: Arc<Notify>` + `drain_range: AtomicU64`:**
+  - Приоритет кодов: **`4403 (TokenRevoked) > 4409 (ReplacedByNewSession) > 4408 (SlowConsumer) > 4429 (RateLimited) > 4400 (BadProtocol) > 1001 (GoingAway/Drain)`**. Обновление **ТОЛЬКО** через CAS-цикл (более низкий приоритет НИКОГДА не затирает более высокий!), строго **до** `close_notify.notify_one()`.
+  - **Нативный `Drain` мимо `mpsc(32)`:** `Hub` хранит `drain_range: AtomicU64` (упакованные `(min_ms, max_ms)`, по умолчанию `500..10_000 ms`). При `SIGTERM` (все сессии) или `ENOSPC`-ротации (строго `session_epoch < current_epoch`) обновляется `drain_range` и выставляется `Priority-CAS(1001) + close_notify.notify_one()` (никогда не кладётся в `mpsc(32)` — 0 потерь при полном `mpsc(32)` и 0 гонок `close_notify` перед `Drain`!).
+  - **RAII `SessionGuard`:** при `Drop` независимо (без вложенности) чистит `shards[sid & 15]`, `PeerRegistry` (только если `active.session_id == self.sid`), `ip_counts` и `active_conns`.
+- **Фиксированный allowlist каналов:** `CHANNEL_GENERAL = 0` (`MAX_CHANNELS <= 8`).
+- **Порядок `SendMsg`:** валидация + проверка **`!draining && !degraded_enospc && session_epoch == current_epoch`** (иначе сразу `Ack(ack_kind=0, ref_id=client_msg_id, seq=0, ts_ms=now, status=3 /* Rejected */)` — в read-only `degraded_enospc` 0 ложных `Ack(0=Ok)` и не расходуется rate-limit!) → rate-limit (`burst 5, 1/2s`) + 8B text-hash (`15 с`) + строгий URL-фильтр выполняются **только если** предварительный `dedup` не сработал; **внутри `broadcast_lock` повторно проверяется `!draining && !degraded_enospc && session_epoch == current_epoch`** (закрывает гонку двух конкурентных `SendMsg` в момент перехода в `ENOSPC`!) и выполняется **финальная атомарная проверка+вставка `dedup[(peer_id, client_msg_id)]` (per-peer кап `<= 64` внутри `50k`, очищается при ротации `server_epoch`)** (закрывает даже узкое окно `4409`-handoff двух перекрывающихся сессий!) → `ChannelCore` append + 16 шардов `try_send` → `vault.try_send`.
+- **`PeerRegistry` + 5-сек `PresenceCache`:** `SignalSend` проверяет `!self`, серверные лимиты, `target.is_alive()` и `target.allow_invites`, а при `TrySendError::Full` у жертвы **НЕ кикает жертву `4408`**.
 
 ### 3.3 2C. Storage Vault & Health (`vault.rs`)
-- Выделенный OS-поток SQLite WAL (`PRAGMA journal_mode=WAL; synchronous=NORMAL; cache_size=-4096; busy_timeout=5000`).
-- Приём из `hub.rs` строго через **неблокирующий `try_send` (`sync_channel(1024)`)**. При `Full` / `ENOSPC`: `molo_storage_dropped_total++` + degraded in-memory mode (повтор раз в `10 с`, чат не тормозит).
-- Прогрев при старте: `server_epoch` (из таблицы `meta`, создаётся CSPRNG 1 раз при инициализации БД), `MAX(seq)`, последние `1024` сообщений на канал, `bans`, и **5-минутное окно `(peer_id, client_msg_id)` в RAM `dedup`** (плановый `SIGTERM` не плодит дублей!).
-- Батч-флаш раз в `1 с` или `64` сообщения; ежечасный pruning `<= 50 000` сообщений/канал (`500`/батч + `wal_checkpoint(PASSIVE)`); при `SIGTERM`: `Drain` → пауза `2 с` → flush → `wal_checkpoint(TRUNCATE)`.
-- Отдельный bind **`127.0.0.1:9100`**: `/metrics` (Prometheus text), **`/healthz`** (event-loop watchdog для `systemd WatchdogSec=30`) и **`POST /reload-tls`** (кроссплатформенный триггер `cert_store.reload_from_disk()`).
-- **RAM на 10 000 онлайн:** `<= 450 МБ` из `1024 МБ` (`sysctl`: `tcp_rmem/wmem = 4096 16384 65536`, `somaxconn = 4096`, `LimitNOFILE=65536`, `MemoryMax=850M`).
+- Выделенный OS-поток SQLite WAL writer (`cache_size=-4096`) + **пул 4 read-only `rusqlite::Connection`** (`query_only=ON; cache_size=-1024`) под `Semaphore(4)`. Хранит таблицы `meta`, `messages`, `revocations`, `ip_bans`.
+- **Zero `seq` Reuse, read-only `degraded_enospc`, запрет «шахматных» дыр и гистерезис `ENOSPC`:**
+  - `meta` хранит `server_epoch: u64` и `clean_shutdown: u8` (`0` во время работы, `1` после полного `SIGTERM`).
+  - При `Full` / `ENOSPC` (`SQLITE_FULL`) на `try_send(sync_channel(1024))` или в writer-потоке → `molo_storage_dropped_total++`, **`degraded_enospc = true`**: `hub.rs` переходит в **read-only degraded режим** (новые `SendMsg` отклоняются с `Ack(0, status=3)` — 0 ложных `Ack(0=Ok)`, при этом чтение RAM ring, presence и эфемерные `Signal` продолжают работать!), **SQLite `INSERT` полностью приостанавливаются до восстановления** (0 «шахматных» дыр в БД!; `GET /messages` ниже `ram_earliest_seq` отдаёт `503 Retry-After`).
+  - **Выход из `ENOSPC` с гистерезисом (0 kick-storm!):** разрешён не чаще раза в **`cooldown >= 60 с`** и **только после** подтверждённой тестовой записи нового `server_epoch` в SQLite `meta` (и проверки свободного места). Перед снятием `degraded_enospc` writer-поток полностью дренирует (сбрасывает) несохранённый остаток `sync_channel(1024)` (исключая 1-строчную дыру на неудавшейся строке `N`), затем под `broadcast_lock`: `head_seq = max(head_seq, db_max_seq) + 10_000`, очистка RAM ring (`earliest_seq = head_seq`), **`dedup.clear()`** (чтобы ручной повтор `OUTBOX`-сообщения после `ENOSPC` не получил `Ack(Dedup)` на потерянный `seq`), обновление `current_epoch`, сброс `degraded_enospc = false`, и триггер **`Priority-CAS(1001) + close_notify`** (`Drain(500..10_000 ms) + Close(1001)` мимо `mpsc(32)`) **СТРОГО сессиям с `session_epoch < current_epoch`** (свежие сессии `E+1` не трогаются!). (Аналогично при старте с `clean_shutdown == 0`: ротация `server_epoch` + `head_seq = max_seq + 10_000`.)
+- **Graceful `SIGTERM`:** `draining.store(true)` (стоп `accept()` + отказ `SendMsg`) → `drain_range` + `Priority-CAS(1001) + close_notify` всем сессиям + `2 с` → завершение writer-потока и всех 4 read-only запросов → `PRAGMA wal_checkpoint(TRUNCATE)` + `clean_shutdown = 1`.
+- **Pruning (`<= 50 000`/канал):** возвращает новый `earliest_seq` в `hub`.
+- **Localhost `127.0.0.1:9100`:** `/metrics`, `/healthz` (`systemd WatchdogSec=30`), `POST /reload-tls` (`X-MoLo-Admin-Token`).
 
 ---
 
 ## 4. Блок 3 — `MoLo Client NetCore` (`apps/launcher/src-tauri/src/net/`)
 
 ### 4.1 3A. Transport Engine (`ws.rs`, `os_watch.rs`)
-- **RFC 8305 Happy Eyeballs v2 (~35 строк в `ws.rs`):** при DNS-резолве с IPv6 + IPv4 сначала стартует IPv6; если нет `SYN-ACK` за `250 мс`, параллельно стартует IPv4 и берётся первый подключившийся (отменяя проигравшего). Навсегда убивает 21-секундные зависания на битом IPv6!
-- **Общий `Arc<rustls::ClientConfig>` с `Resumption::in_memory_sessions(32)`** разделяется между WS и HTTP REST (жётские HTTP-таймауты: `3 с` connect, `5 с` total, 2 авто-ретрая для `GET /messages`).
-- **90-строчный RAII `os_watch.rs`:** `NotifyRouteChange2` + `NotifyIpInterfaceChange` (`windows = "0.58"`), `200 мс` debounce, UAF-безопасный `Drop` (`CancelMibChangeNotify2` строго **до** `Arc::from_raw`).
-- **Windows Sleep/Hibernate Detector + `800 ms Ping` probe (`actor.rs`):**
-  - Если между тиками `|SystemTime_delta - Instant_delta| > 15 с` (ПК проснулся из сна!) ИЛИ сработал `os_watch`: при `Disconnected` мгновенно будит backoff (`50–250 мс` micro-jitter, лимит `<= 1/2с`), при `Connected` шлёт 5-байтный `Ping` probe с дедлайном `800 мс` (ловит и смену Wi-Fi, и обрыв split-tunnel VPN, и сон ПК, игнорируя шум WSL2/Hyper-V).
-- **Full Jitter Backoff** (`250 мс..30 с`, сброс `attempt = 0` только после `>= 10 с` стабильной сессии) + `Drain` + piggybacked keepalive `35 ± 5 с` от `last_rx` (`10 с` дедлайн на `Pong`, который заодно обновляет `online_total`/`in_game_total`).
+- **Единый `connect_tls_happy_eyeballs(host, port, tls_cfg)` для WS и HTTP:**
+  - Корневые CA: **`rustls-platform-verifier`** (Windows CryptoAPI/SChannel), плюс **`Verifier::new_with_extra_roots(certs, provider)`** для `#[cfg(test)]` / `molo-net-loadgen` / dev-флага (без правок системного хранилища Windows и без `danger_accept_invalid_certs`!). Тестовые сертификаты для `127.0.0.1..4` генерируются с **IP SAN**.
+  - Чередование v6/v4, фора `250 мс`, мгновенный переход при `WSAECONNREFUSED` (`[::1]` на Windows `localhost`), общий `ServerName` и `Resumption::in_memory_sessions(32)` между WS и HTTP (`3 с` connect / `5 с` total). Клиентский WS-writer поверх `tokio_rustls::TlsStream` всегда вызывает `flush().await` сразу после `write_frame` (исключает залипание одиночных исходящих `Hello`/`SendMsg`/`Ping`/`SignalSend` в TLS-буфере).
+- **90-строчный RAII `os_watch.rs` (`windows = "0.58"` + фичи `Win32_NetworkManagement_IpHelper`, `Win32_Networking_WinSock`, `Win32_Globalization` для `fos.rs`, а также `Win32_Graphics_Gdi` (`MonitorFromWindow`) и `Win32_UI_WindowsAndMessaging` (`GetWindowRect`, `IsIconic`, `IsWindowVisible`, `GetForegroundWindow`) для `UiGate::is_occluded_by_game_window`):**
+  - Отдельный `Arc::into_raw` на каждый валидный `HANDLE`, обёрнутый в `struct SendHandle(HANDLE)` (`unsafe impl Send`). При ошибке второй регистрации (`NotifyIpInterfaceChange`) немедленно откатывает первый handle (`CancelMibChangeNotify2` + `Arc::from_raw`) и освобождает второй `Arc::from_raw`.
+  - Внутри `extern "system"` callback — обязательный **`std::panic::catch_unwind`** (запрет unwind через FFI!).
+  - В `Drop` (строго вне callback и без удержанных локов!): для каждого валидного handle сначала `CancelMibChangeNotify2(h)`, затем `Arc::from_raw(ptr)`.
+- **Sleep-Jump & Adaptive Probe (`actor.rs`):** `clock_offset_ms: i64` (`RTT/2`), sleep-jump `i128` (`> 15 с`), адаптивный probe дедлайн **`max(1500 мс, 3 * ewma_rtt)`**, Full Jitter (`>= 10 с` стабильности), keepalive `35 ± 5 с` от `last_rx` + `10 с` Pong timeout.
 
-### 4.2 3B. Local-First Engine (`actor.rs`, `state.rs`, `ui_gate.rs`)
-- **0-ms Cold Start (`net-cache.json`) & URL-Scoped Token (`net-session.json`):** оба файла в `%LOCALAPPDATA%\MojaveWithLove\` привязаны к `server_url` (плюс `server_epoch` в кэше). По умолчанию `server_url: None` (override через `MOLO_NET_URL` / `config.json` / `option_env!("MOLO_DEFAULT_SERVER_URL")`) — без поднятого сервера лаунчер тихо работает в автономном режиме с `0` DNS NXDOMAIN ошибок. У `SessionToken` кастомный `Debug` → `SessionToken([REDACTED])` (исключает утечку секрета в логи).
-- **0-ms Optimistic Send & `clock_offset_ms`:** клиент считает `clock_offset_ms = welcome.server_ts_ms - local_ts_ms`, поэтому оптимистичные таймстампы не прыгают при сбитых часах Windows. Нажатие Enter сразу рисует сообщение (`Sending`), при `Ack(Ok|Dedup)` → `Delivered`. `OUTBOX_MAX_AGE_MS = 120s` (`< 300s` серверного `dedup`), старше 2 мин → ручной retry с новым `client_msg_id`.
-- **Catchup + Epoch Reset + Overflow Recovery:**
-  - Если `welcome.server_epoch != cached_epoch` ИЛИ `last_applied_seq > welcome.head_seq` (вайп БД или переключение dev↔prod) → чистый сброс `last_applied_seq = 0`, очистка локального кэша и загрузка хвоста `GET /messages?limit=50`.
-  - Если `<= 16` пропущенных → прилетают сразу с `Welcome` (0 лишних RTT).
-  - Если `> 16` → `GET /messages?after=...&limit=50` + буферизация live в `pending_live: BTreeMap(64)`. Если при ураганном флуде `pending_live` переполнился (`live_overflow = true`), клиент повторяет `GET /messages?after={new_last}` (макс. 3 итерации → прыжок к свежему хвосту `limit=50` с плашкой `Gap`) — дыра невозможна!
-- **3-режимный `UiGate`:** `Hidden / Minimized` = **`0` `app.emit`/с**; `VisibleUnfocused` (2-й монитор) = батч `500 мс`; `Focused` = 1 `net_sync_state()` при выходе из `Hidden` + батч `150 мс`.
+### 4.2 3B. Local-First Engine (`actor.rs`, `state.rs`, `ui_gate.rs`, `fos.rs`)
+- **Single-Instance + `config_mu` + `ExitRequested`:** `tauri-plugin-single-instance` первым в `lib.rs` (sync callback читает lock-free `in_game: Arc<AtomicBool>`, не крадёт фокус при `in_game`), `config_mu: std::sync::Mutex<()>`, `RunEvent::ExitRequested` с 3-состоянием `AtomicU8` (`Running/CleaningUp/ReadyToExit`) + `2 с` hard timeout на чистый shutdown.
+- **URL-scoped `net-cache.json` & `net-session.json` + `Debug([REDACTED])`:** дефолт `server_url: None`; авто-рефреш через `POST /v1/token/refresh` при `token_refresh_recommended`.
+- **Optimistic Send, `OUTBOX` & Epoch/Gap Resync:** `client_msg_id` = `CSPRNG non-zero u64`, `OUTBOX` привязан к `(server_url, server_epoch)`, `OUTBOX_MAX_AGE_MS = 120s`; при `Ack(Ok|Dedup, seq=X)` слияние по `seq=X` без дубля. При **`welcome.server_epoch != local_server_epoch`**: обновить `local_server_epoch = welcome.server_epoch`, перевести висящие `OUTBOX`-сообщения в `Failed (Повторить вручную)` с явной подсказкой, **сдвинуть `last_applied_seq = welcome.head_seq`**, вставить `Gap`-разделитель если локальный кэш был не пуст, и (если кэш пуст/отстал) догрузить свежий `?limit=50` со слиянием строго по `seq` без дублей (никогда не вызывать `?after=old_seq` через границу эпох!).
+- **Catchup + `pending_live(64)` overflow recovery** (макс. 3 раунда → свежий хвост + `Gap`; при **любом** ответе `GET /messages?after=X` с `gap_dropped == true`, включая `items: []`, **всегда** сдвигать **`last_applied_seq = last_applied_seq.max(resp.head_seq)`**, чтобы 0 циклов `gap_dropped`!).
+- **`Signal` защита:** `allow_invites: bool`, `ignore_list` (`max 256` в `config.json`), `MAX_PENDING_INVITES = 5`, per-sender cooldown `30 с`.
+- **Единый `UiGate` (для `net:*` И `bridge:*`!) с `state_rev: u64` + `server_epoch: u64`:**
+  - `Hidden` активируется при `is_minimized || !is_visible || (in_game && !is_focused && is_occluded_by_game_window)` (`MonitorFromWindow` + `GetWindowRect` окна FNV) → **`0` `app.emit`/с**.
+  - Если лаунчер на **2-м мониторе** или рядом с оконным FNV (`!is_occluded_by_game_window`) → **`VisibleUnfocused`** (коалесцированный батч `500 мс`, `0` кражи фокуса!).
+  - При выходе `Hidden -> VisibleUnfocused/Focused` UI **принудительно** запрашивает оба снапшота (`get_bridge_state()` + `net_sync_state()` с `state_rev`), а события, пришедшие во время in-flight запроса, буферизуются и применяются при `ev.state_rev > snap.state_rev` (ноль потерянных строк логов/чата!).
+  - `share_game_activity = false` маскирует `in_game = false` прямо в Rust `actor.rs`.
+- **Opt-in `fos.rs`:** `std::fs::File::open` (`FILE_SHARE_READ | WRITE | DELETE`), `<= 4096 B`, `500 мс` debounce, кодировка через `GetUserDefaultUILanguage()` + ручной выбор.
 
 ### 4.3 3C. Thin UI Surface (`apps/launcher/src/`)
-- **Проверенный CSP Tauri v2.13.1 (`tauri.conf.json`):**
+- **CSP (`tauri.conf.json`, проверить в `VERIFIED_NO_CFG_DEV` релизе `tauri 2.13.1`):**
   `"default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"`
-- `useSocial.ts`: 0 сетевых API, 10-сек pull `net_fetch_presence_page` **только** когда вкладка «Сообщники» открыта И окно видимо.
-- Виртуализированные списки в `GlobalChatDock.tsx` & `CompanionsView.tsx`, компактный тост приглашения (`PartyInvite`: Принять / Отклонить / Заглушить) в стиле `theme.css` под будущий `poehali.dev`, тумблер «Автономный режим» (`net_enabled`).
+- `useSocial.ts` + обновлённый `useMoLoBridge.ts` (merge по `state_rev`/`seq`, убрать `receivedLiveEvent` гонку), виртуализация `GlobalChatDock` (`chars <= 280 && bytes <= 1024`) & `CompanionsView` (`[...val].length <= 24`), безфокусный тост приглашения, тумблер «Автономный режим» + диалог `ReadOnly Fallout.ini`.
 
 ---
 
 ## 5. Блок 4 — План реализации и Proving Ground (6 фаз, строгий TDD)
 
-### Фаза 0 — Блок 1: `shared/schemas/net-v1.md`, `shared/molo-net-proto` и `services/Cargo.toml`
-- 10 опкодов WS (`0x01..0x0A`), 4 REST DTO, Close Codes `4400..4429`, 1B header `[ver:2b|opcode:6b]`, `sanitize.rs`.
-- **Тесты:** round-trip 10 опкодов (вкл. `Signal <= 512 B`) + REST DTO, отказ `> 4096 B`, Bidi/zero-width/control-char, кириллица.
+### Фаза 0 — Блок 1 + Pre-`v0.3` FNV Hardening (`molo-net-proto`, `services/Cargo.toml`, `tools/build-net.ps1`, фиксы `v0.2`)
+- **0A:** `shared/schemas/net-v1.md`, self-contained `shared/molo-net-proto` (`34 B` token + Base64URL, 10 WS опкодов, `Ack` с `ack_kind = 0|1|2`, 5 REST DTO, `sanitize.rs`, строгий URL-фильтр), `services/Cargo.toml`, **`tools/build-net.ps1`** (с экспортом VS18 `CMAKE` и `AWS_LC_SYS_PREBUILT_NASM=1`!).
+- **0B (стыки `v0.2` с живым FNV):** `ini.rs` (`is_readonly` + явное снятие для save **и** restore + полный откат `Fallout.ini` и `ReadOnly` при ошибке `FalloutPrefs.ini` + `fDefaultFOV`/`bFull Screen`/запрет обрубка для обоих INI/BOM/регистр/валидация backup ID), `plugins.rs` (индекс только по файлам `Data\`), `config.rs` (`#[serde(default)]` + `validate_callsign`), `lib.rs` (`tauri-plugin-single-instance` первым с lock-free `in_game: Arc<AtomicBool>` без кражи фокуса + `std::sync::Mutex` `config_mu` + 3-состояние `AtomicU8 (Running/CleaningUp/ReadyToExit)` с `2 с` hard timeout в `ExitRequested`), `CompanionsView.tsx` (Unicode scalar counter).
 
 ### Фаза 1 — Блок 2B + 2C: `hub.rs` & `vault.rs` (`services/molo-chat-server`)
-- RAII `SessionGuard`, 16-shard `SessionId` подписки + `ChannelCore` (`ring 1024`, `<= 16` inline, `dedup 50k`/5 мин) + `PeerRegistry` (`4409`) + 1-RTT `Signal` роутер + 5-сек `PresenceCache`; OS writer SQLite WAL (`try_send`, `ENOSPC` degraded mode, hourly pruning, прогрев 5-мин `dedup`), `SIGTERM` `Drain` + `127.0.0.1:9100` (`/metrics` + `/healthz`).
-- **Тесты:** `SessionGuard` RAII cleanup при панике/выходе, `size_of_val(&conn_future) <= 4096`, конкурентный subscribe-before-snapshot (`0` дыр/`0` дублей), сохранение `dedup` через рестарт, `Signal` delivered / target-offline / rate-limit, `4409`, `4408`, `ENOSPC` не блокирует Tokio.
+- Строгая иерархия `broadcast_lock -> ChannelCore -> shards[i]`, атомарный `Subscribe` + повторная проверка `revocation_set` сразу после вставки в `PeerRegistry`, RAII `SessionGuard`, Priority-CAS `close_code` (`4403 > 4409 > 4408 > 4429 > 4400 > 1001`), allowlist каналов (`0`), read-only `degraded_enospc` (`SendMsg → Ack(0, status=3)`), повторная проверка `!draining && !degraded_enospc && session_epoch == current_epoch` и финальный `dedup` (с `dedup.clear()` при ротации `server_epoch`, per-peer `64`) внутри `broadcast_lock`, серверные лимиты на `SignalSend`/`SetActivity`/`Ping (0x08)` (**`SignalDeliver` никогда не кикает жертву `4408`**!), нативный `Drain(500..10_000ms)` через `drain_range` + `Priority-CAS(1001)` мимо `mpsc(32)`, 5-сек `PresenceCache`; SQLite WAL OS writer + пул 4 read-only `Connection` (`Semaphore(4)`) + персистентные `revocations`/`ip_bans` + `clean_shutdown`/гистерезис `ENOSPC` (`>= 60 с`) + epoch kick строго `session_epoch < current_epoch` + `earliest_seq` sync + `127.0.0.1:9100` (`/metrics`, `/healthz`, `X-MoLo-Admin-Token` `/reload-tls`).
+- **Тесты:** `SessionGuard` при панике, `size_of_val(&conn_future) <= 4096`, атомарный `Subscribe` + упорядоченный `Broadcast` (0 дыр/дублей, замер p99 `broadcast_lock`), пост-`PeerRegistry` `revocation_set` race → `4403`, Priority-CAS (`4403`/`4409` не затираются `4408`/`1001`), спам `SignalSend` на жертву не вызывает `4408`, read-only `degraded_enospc` (`SendMsg → Ack(0, status=3)` + re-check под `broadcast_lock`), `ENOSPC` recovery с гистерезисом `>= 60 с` + `dedup.clear()` кикает только `session_epoch < current_epoch` (включая при полном `mpsc(32)`!), персистентность банов через рестарт.
 
-### Фаза 2 — Блок 2A: `edge.rs` (TLS 1.3 + `SIGHUP` CertSwap + REST + WS Upgrade + HMAC Auth)
-- `hyper` 1.x (4 REST роута) + `fastwebsockets` upgrade, `rustls` (`aws_lc_rs`, `ECDSA P-256`/`Ed25519`, `Ticketer::new()`, `ArcSwap<CertifiedKey>` на `SIGHUP`, `set_buffer_limit(4096)`), `MOLO_MAX_CONNS` (`503`), HMAC-SHA256 (2 `kid`, серверные часы), PoW `MOLO_POW_BITS=18` + `60s` anti-replay, `Semaphore(256)`, Slowloris `5 с`/`90 с`, CGNAT IP (`24..32`), per-session buckets + 8B text-hash.
-- **Тесты:** `SIGHUP` hot-reload сертификата без обрыва активного WS, `MOLO_MAX_CONNS` возвращает `503`, PoW replay → `409`, TLS 1.3 `HandshakeKind::Resumed`, ротация `kid`, `4403` ban, Slowloris `<= 5 с`, CGNAT (20 OK, 33-й блок), `/v1/presence` и `/v1/channels/{id}/messages`.
+### Фаза 2 — Блок 2A: `edge.rs` (TLS 1.3 + `accept_with` + CertSwap + 5 REST + 1-Task Cancel-Safe WS + HMAC Auth)
+- `TlsAcceptor::accept_with` (`set_buffer_limit(8192)`), `ArcSwap<CertifiedKey>`, `hyper` 1.x (`.timer(TokioTimer::new())`, `.header_read_timeout(5s)`, `.keep_alive(false)`, `.serve_connection(io, svc).with_upgrades()`, `timeout(5s, Limited(1024))`), 1-task cancel-safe `fastwebsockets = { version = "0.10", features = ["upgrade", "unstable-split"] }` Путь A (`upgrade::upgrade` → `ws.set_auto_pong(false)` / `set_auto_close(false)` / `set_max_message_size(4096)` / `set_writev(false)` → `ws.split(tokio::io::split)`, двойной цикл `pin!(read_fut)`, `write_frame_checked` с **`ws_write.write_frame(frame).await?; ws_write.flush().await`** поверх `tokio_rustls::TlsStream`, `5 s` write-timeout + `500 ms` grace при `close_notify` → чистый `Frame::close`/`Drain+1001` vs `HardDrop`, отказ на `Text`/`Continuation`/`fin=false`), `MOLO_MAX_CONNS = 8 000` (HTTP+WS), `to_canonical()` + `4409` IP-обход только для `(peer_id, canonical_ip)`, `34 B` HMAC (`4 kid`, `verify_slice`, `/v1/token/refresh` проверяет HMAC **до** лимитов и списывает **`per-peer` (`2, 1/час`) строго ДО `per-IP` CGNAT (`12..24, 1/60s`)**), `GET /messages?after=X` строго `seq > after` (`items: []` + `head_seq`), PoW с `CHALLENGE_TTL_SEC=60` / `18..=24` / domain-separated `"molo-pow-v1:"` под `Semaphore(4)`.
+- **Тесты:** cancel-safe WS под одновременным flood read+write, мгновенный `flush()` одиночного `Ack`/`Pong` поверх `tokio_rustls::TlsStream` без ожидания следующего фрейма, `write_frame_checked` `5 s` timeout и `500 ms` grace на `Welcome + inline` (0 порчи потока, чистый `4409` close, `HardDrop` без `Frame::close` на мёртвом сокете), `Drain+Close(1001)` при полном `mpsc(32)`, control-Ping flood → `4429`, `::ffff:1.2.3.4` `to_canonical()`, `/v1/token/refresh` (HMAC → `per-peer` строго до `per-IP` `12..24`, сохранение `peer_id`, отказ забаненному), `CHALLENGE_TTL_SEC=60` / `18..=24` / `"molo-pow-v1:"`, `GET /messages?after=X` с `max_available_seq <= after` → `items: []`, `POST /reload-tls` на Windows 11 без разрыва WS, `MOLO_MAX_CONNS → 503`, `HandshakeKind::Resumed`, Slowloris headers + body `<= 5 с`, `GET /messages` `503` в degraded `ENOSPC`.
 
-### Фаза 3 — Блок 3A + 3B: `apps/launcher/src-tauri/src/net/` (Transport + Local-First)
-- Happy Eyeballs v2 (`ws.rs`), общий TLS 1.3 PSK cache, 90-строчный RAII `os_watch.rs`, sleep-jump detector + `800 ms` probe, `net-cache.json` (`0 мс` cold start), Optimistic Send (`OUTBOX_MAX_AGE_MS = 120s`), `pending_live(64)` catchup merge, Close Code FSM (`4400..4429`), Full Jitter (`>= 10 с`), `Signal` handler + `allow_invites`/`ignore_list`.
-- **Тесты:** Happy Eyeballs падение IPv6 → мгновенный IPv4 fallback, sleep-jump триггерит probe, `net-cache.json` cold start, RST без дыр/дублей, `>16` catchup + `pending_live`, `4409`/`4403` стоп, `4401` refresh, `Signal` accept/ignore, 100× create/drop `OsWatcher`, `net_enabled = false` → `0` сокетов.
+### Фаза 3 — Блок 3A + 3B: `apps/launcher/src-tauri/src/net/` + `fos.rs`
+- Общий `connect_tls_happy_eyeballs` (`rustls-platform-verifier` + `new_with_extra_roots` для тестов/dev, IP SAN, instant `[::1]` fallback, общий PSK cache WS+HTTP), 90-строчный `os_watch.rs` (2 `Arc`, `catch_unwind`), `clock_offset_ms: i64`, sleep-jump `i128` + `max(1500ms, 3*ewma_rtt)` probe, `net-cache.json` + `net-session.json` (URL-scoped, `Debug([REDACTED])`), CSPRNG `OUTBOX` + epoch-reset UX, `Signal` (`ignore_list(256)`, `MAX_PENDING_INVITES(5)`, `30s` cooldown), opt-in `fos.rs` (`FILE_SHARE_DELETE`, `GetUserDefaultUILanguage`).
+- **Тесты:** Happy Eyeballs `[::1]` refuse → `127.0.0.1`, sleep-jump probe, `net-cache.json` + `server_epoch` reset, `OUTBOX` `Dedup` merge, `4409`/`4403`/`4401`/`refresh`, `100× create/drop OsWatcher`, `.fos` парсер (`CP1251`/`CP1250`/битые байты + конкурентное удаление файла при чтении!), `net_enabled = false` → `0` сокетов.
 
-### Фаза 4 — Блок 3C: `UiGate`, Tauri IPC, CSP и Thin UI Surface (`apps/launcher/`)
-- `ui_gate.rs`, связка `BridgeConnectionState -> SetActivity`, команды `net_*`, CSP `connect-src ipc: http://ipc.localhost`, `useSocial.ts`, виртуализация `GlobalChatDock.tsx` & `CompanionsView.tsx`, invite toast banner, тумблер «Автономный режим».
-- **Тесты:** Rust `UiGate` (`0` emit в `Hidden`), Vitest (`useSocial`, Optimistic Send, `Gap`, `Signal` invite toast, `4409`, оффлайн-тумблер), полный `tools/build.ps1` (`VERIFIED_NO_CFG_DEV`).
+### Фаза 4 — Блок 3C: Единый `UiGate` (`net:*` + `bridge:*`), CSP и Thin UI Surface
+- Разделённые `allow_focus_change = !in_game || is_focused` и единый `UiGate` (`in_game && !is_focused && is_occluded_by_game_window` → `Hidden`, `VisibleUnfocused` на 2-м мониторе / рядом с оконным FNV, `state_rev`, `server_epoch`, принудительный resync `get_bridge_state` + `net_sync_state` с буферизацией `ev.state_rev > snap.state_rev` при выходе из `Hidden`), команды `net_*`, CSP `connect-src ipc: http://ipc.localhost`, `useSocial.ts` + обновлённый `useMoLoBridge.ts`, виртуализация `GlobalChatDock` (`chars <= 280 && bytes <= 1024`) & `CompanionsView`, безфокусный тост приглашения, тумблер «Автономный режим» + диалог `ReadOnly` INI (save & restore).
+- **Тесты:** Rust `UiGate` (Exclusive Fullscreen `is_occluded_by_game_window` → `Hidden` `0` emit; 2-й монитор / оконный FNV → `VisibleUnfocused` `0` focus steal; resync + `ev.state_rev > snap.state_rev` после `Hidden`), Vitest (`useSocial`, Optimistic Send, `Gap`, `Signal` toast, `4409`, `ReadOnly` INI), полный `tools/build.ps1` (`VERIFIED_NO_CFG_DEV`) + `tools/build-net.ps1`.
 
 ### Фаза 5 — Блок 4: Proving Ground (`services/molo-net-loadgen` + Windows 11 + Steam PCR)
-- Multi-loopback (`127.0.0.1..4`) на Windows/Linux:
-  1. `10 000` TLS+WS соединений (`VmRSS` + `/proc/net/sockstat` ≤ 450–500 МБ на Linux/WSL2/VPS).
-  2. Шторм `SIGTERM` (`Drain`) и `SIGKILL` — `0` дыр, `0` дублей, `0` OOM.
-  3. `50` медленных клиентов → `4408`, остальные `9 950` с p99 `< 100 мс`; `Signal` 1-RTT `< 60 мс`.
-  4. Потеря `AckMsg` + рестарт внутри 5-мин `dedup` + `>16` HTTP catchup + `SIGHUP` cert swap под нагрузкой.
-  5. Живая проверка Windows 11 + Steam FNV PCR: смена Wi-Fi (`< 400 мс`) + `live_pcr_smoke` (`601/601` файлов игры не тронуты!).
+- Multi-loopback (`127.0.0.1..4` с IP SAN + `new_with_extra_roots`):
+  1. `8 000–10 000` TLS+WS соединений: замер `VmRSS`, `/proc/net/sockstat` (`<= 700 МБ`) и p99 `broadcast_lock` на `1 vCPU`.
+  2. Шторм `SIGTERM` (`Drain`) и `SIGKILL` (`clean_shutdown=0` → `server_epoch` rotation) — `0` дыр, `0` дублей, `0` OOM.
+  3. `50` медленных клиентов → `4408`; `SignalSend` DoS на жертву → жертва жива, атакующий получает `Ack(RateLimited)`; `POST /reload-tls` под нагрузкой.
+  4. Живая проверка Windows 11 + Steam FNV PCR: смена сети (`< 400 мс`), `bPlayAudioInBackground` на `1.4.0.525`, `.fos` read-only чтение на `D:\Документы\My Games\FalloutNV\Saves\`, `live_pcr_smoke` (`601/601` файлов игры не тронуты!).
 
-### Фаза 6 — Деплой Debian 12, `tools/build-net.ps1`, документация и финальное ревью
-- `99-molo-net.conf`, `molo-chat-server.service` (`WatchdogSec=30`), ACME `ECDSA P-256` с `SIGHUP` / `POST /reload-tls` хуком, скрипт `tools/build-net.ps1` (`cargo test` + `clippy --all-targets -- -D warnings` + `fmt --check` для `services/Cargo.toml`), обновление `docs/HANDOFF.md` и `GEMINI.md`, финальное whole-branch ревью на `pro`.
+### Фаза 6 — Деплой Debian 12, документация и финальное ревью
+- `99-molo-net.conf`, `molo-chat-server.service` (`WatchdogSec=30`, `LimitNOFILE=65536`, `MemoryMax=850M`), ACME `ECDSA P-256` с `SIGHUP` хуком, обновление `docs/HANDOFF.md` и `GEMINI.md`, финальное whole-branch ревью на `pro`.
 
 ---
 
-## 6. Итог финального прогона-лабиринта (12 стыков закрыто)
+## 6. Журнал итеративного точения топором (Axe-Audit Log)
 
-| # | Стык / корявость, найденная в v3 | Исправление в v3.1 |
-|---|---|---|
-| 1 | `Signal` не имел `signal_id`, а `AckMsg` костыльно перегружал `channel_id`/`seq` | Единый `Ack(ack_kind, ref_id, seq, ts_ms, status)` + `signal_id` в `Signal` |
-| 2 | Получатель `Signal` получал только `from_peer_id` и не знал имя/издание для тоста | Сервер подставляет доверенные `from_callsign` + `from_edition` из `PeerRegistry` |
-| 3 | Двусторонние `Ping/Pong` + отсутствие `server_ts_ms` (прыжки часов в Optimistic UI) | Строго `C→S Ping` / `S→C Pong`; `server_ts_ms` в `Welcome` (`clock_offset_ms`) |
-| 4 | `GET /messages` и `GET /presence` без Bearer Auth → SQLite DoS и скрейпинг без PoW | Обязательный `Bearer` HMAC (~200 нс) + per-peer лимит + `Semaphore(4)` на SQLite read |
-| 5 | Не было лимита на HTTP body (`POST /token`) и политики `X-Forwarded-For` | `MAX_HTTP_BODY_BYTES = 1024`, `MAX_HTTP_HEADERS = 24`, `peer_addr()` по умолчанию |
-| 6 | Неоднозначность `?after=&before=` одновременно и поведение на первом старте | 3 взаимоисключающих режима (`tail` / `after` / `before`, оба вместе → `400`) |
-| 7 | `last_applied_seq > head_seq` после вайпа БД / смены сервера навсегда морозил чат | `server_epoch` (из SQLite `meta`) в `Welcome` → чистый сброс + загрузка хвоста |
-| 8 | Переполнение `pending_live(64)` при флуде во время HTTP catchup создавало дыру | `live_overflow` добор (макс. 3 раунда → свежий хвост + `Gap`) |
-| 9 | Незафиксированный allowlist `channel_id` → риск OOM на 65 535 каналах | Жёсткий allowlist (`CHANNEL_GENERAL = 0`, `MAX_CHANNELS <= 8`, остальные → `4400`/`404`) |
-| 10 | `SIGHUP` не компилируется на Windows 11 (сломал бы `cargo test` на dev-машине) | Кроссплатформенный `cert_store.reload_from_disk()` (`#[cfg(unix)] SIGHUP` + `POST /reload-tls` + hourly mtime) |
-| 11 | Дефолтный несуществующий URL давал бы DNS NXDOMAIN ошибки; риск утечки токена в лог | Дефолт `server_url: None` (тихий автономный режим), URL-scoped файлы, `Debug([REDACTED])` |
-| 12 | `services/Cargo.toml` не проверялся единым build-скриптом | Добавлен `tools/build-net.ps1` (`test` + `clippy -D warnings` + `fmt --check`) в Фазу 6 |
+- **Round 1 (`pro`, FNV Reality + `v3.1`):** `CRITICAL=10, IMPORTANT=11, MINOR=8` — **все закрыты в `v4`**.
+- **Round 2 (`pro`, `v4`):** `CRITICAL=4, IMPORTANT=8, MINOR=6` — **все закрыты в `v5`**.
+- **Round 3 (`pro`, `v5`):** `CRITICAL=3, IMPORTANT=5, MINOR=6` — **все 3C + 5I + 6M закрыты в `v6`** (`C1` write-timeout `5 с` + `close_notify` `select!` на каждом `ws_write.write_frame` включая шаг 3 `Welcome + inline`; `C2` разделение `allow_focus_change` и `UiGate` через `is_occluded_by_game_window` для 2-го монитора/оконного FNV; `C3+I4` запрет `INSERT` в SQLite при `degraded_enospc`, гистерезис `>= 60 с` + подтверждённая запись `server_epoch` + `Drain(500..5000ms)` строго по `session_epoch < current_epoch`; `I1` `.timer(TokioTimer::new())` + `.with_upgrades()` в `hyper 1.x`; `I2` `tokio::io::split` + двойной цикл `pin!(read_fut)` без `E0499`; `I3` CGNAT-лимит per-IP `12..24` на `/v1/token/refresh`; `I5` `CHALLENGE_TTL_SEC=60`, `18..=24`, domain-separated HMAC `"molo-pow-v1:"`; + все 6 `MINOR`: `Win32_Globalization`, `SendHandle` + rollback в `os_watch`, `fDefaultFOV` fallback & `was_*_readonly` в `ini.rs`, lock-free `in_game: AtomicBool` + 3-state `AtomicU8` в `ExitRequested`, `dedup` внутри `broadcast_lock`, `revocation_set`/`ip_bans` на всех 5 REST + живой `4403`, буферизация `ev.state_rev > snap.state_rev` в `useMoLoBridge.ts`).
+- **Round 4 (`pro`, `v6`):** `CRITICAL=1, IMPORTANT=2, MINOR=3` — **все 1C + 2I + 3M закрыты в `v7`** (`C1` cancel-safe `write_frame_checked` с `500 ms` grace при `close_notify` + `HardDrop` без `Frame::close` при таймауте; `I1` read-only `degraded_enospc` с `Ack(0, status=3)`, строгий `seq > after` / `items: []` + сдвиг `last_applied_seq = head_seq` при смене `server_epoch`/`gap_dropped`, `1001` в Priority-CAS и нативная отправка `Drain(500..10_000ms) + Close(1001)` мимо `mpsc(32)`; `I2` компилируемый Путь A `fastwebsockets` `["upgrade", "unstable-split"]` `upgrade::upgrade -> ws.set_* -> ws.split(tokio::io::split)`; + `M1` синхронизация Фаз 0B/1/2/4, `M2` `Win32_Graphics_Gdi`/`Win32_UI_WindowsAndMessaging`, `M3` проверка HMAC до IP-лимита на `/v1/token/refresh` и `Drain(500..10_000ms)` под CGNAT).
+- **Round 5 (`pro`, `v7`):** `CRITICAL=0, IMPORTANT=1, MINOR=3` — **все 1I + 3M закрыты в `v8`** (`I1` `ws_write.flush().await` внутри `write_frame_checked` и на клиентском `TlsStream` против залипания одиночных TLS-записей в `tokio_rustls`; `M1` строгий порядок `per-peer` ДО `per-IP` на `/v1/token/refresh`; `M2` повторная проверка `!draining && !degraded_enospc && session_epoch == current_epoch` под `broadcast_lock` + `dedup.clear()` при ротации `server_epoch`; `M3` повторная проверка `revocation_set` сразу после вставки в `PeerRegistry`).
+- **Round 6 (`pro`, `v8`):** **`CRITICAL=0, IMPORTANT=0, MINOR=3` — ГОТОВ К РЕАЛИЗАЦИИ** (дополированы 3 финальных minor-штриха: возврат `per-peer` токена при отказе `per-IP` на `/v1/token/refresh`, сброс остатка `sync_channel(1024)` до снятия `degraded_enospc`, и «выполняются» вместо «пропускаются» в §3.2).
