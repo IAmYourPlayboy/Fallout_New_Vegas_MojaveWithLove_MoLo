@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(MoLoCore LANGUAGES CXX)
+project(MoLoCore LANGUAGES C CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "MoLo.Core requires Windows.")
@@ -29,7 +29,57 @@ FetchContent_Declare(
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
-FetchContent_MakeAvailable(nlohmann_json Catch2)
+set(CMAKE_DISABLE_FIND_PACKAGE_Doxygen ON CACHE BOOL "" FORCE)
+set(ZYCORE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(ZYCORE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYCORE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZYCORE_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    Zycore
+    URL https://github.com/zyantific/zycore-c/archive/refs/tags/v1.5.1.tar.gz
+    URL_HASH SHA256=292ec0b30a68a6be416119756238efb5ab34122de80cca884e269e28f6fc126b
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+FetchContent_MakeAvailable(nlohmann_json Catch2 Zycore)
+
+# Expose FetchContent Zycore to Zydis's find_package(Zycore QUIET) without git submodule fetch
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/_zycore_find")
+file(WRITE "${CMAKE_BINARY_DIR}/_zycore_find/ZycoreConfig.cmake" "set(Zycore_FOUND TRUE)\n")
+list(APPEND CMAKE_PREFIX_PATH "${CMAKE_BINARY_DIR}/_zycore_find")
+
+set(ZYDIS_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_MAN OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_DECODER ON CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_ENCODER OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_FORMATTER OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_AVX512 OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_KNC OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_SEGMENT OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    Zydis
+    URL https://github.com/zyantific/zydis/archive/refs/tags/v4.1.0.tar.gz
+    URL_HASH SHA256=31f23de8abb4cc2efa0fd0e827bbabcaa0f3d00fcaed8598e05295ba7b3806ad
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+set(SAFETYHOOK_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_BUILD_TEST OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_AMALGAMATE OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    safetyhook
+    URL https://github.com/cursey/safetyhook/archive/refs/tags/v0.6.9.tar.gz
+    URL_HASH SHA256=2cd773fbcec62945e8fae4b1858ecc77e7cfa84d55df694cb38676d440dd47d2
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+FetchContent_MakeAvailable(Zydis safetyhook)
 
 add_library(molo_core_lib STATIC
     src/memory/pattern_scanner.cpp
@@ -37,6 +87,8 @@ add_library(molo_core_lib STATIC
     src/ipc/ipc_framing.cpp
     src/ipc/ipc_router.cpp
     src/ipc/pipe_client.cpp
+    src/vfs/vfs_manifest.cpp
+    src/vfs/vfs_path.cpp
     src/core_config.cpp
     src/session_handshake.cpp
     src/module_host.cpp
@@ -50,6 +102,7 @@ target_include_directories(molo_core_lib PUBLIC
 
 target_link_libraries(molo_core_lib PUBLIC
     nlohmann_json::nlohmann_json
+    safetyhook::safetyhook
     bcrypt
 )
 
@@ -110,6 +163,19 @@ if(MSVC)
     target_compile_options(molo_core_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
 endif()
 
+add_executable(molo_vfs_tests
+    tests/test_vfs_path.cpp
+)
+
+target_link_libraries(molo_vfs_tests PRIVATE
+    molo_core_lib
+    Catch2::Catch2WithMain
+)
+
+if(MSVC)
+    target_compile_options(molo_vfs_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
+endif()
+
 include(CTest)
 add_test(NAME molo_core_tests COMMAND molo_core_tests)
 add_test(NAME test_phase1_crash_mailbox COMMAND molo_core_tests "[test_phase1_crash_mailbox]")
@@ -120,3 +186,5 @@ add_test(NAME c4_dump_rotation_and_sanitize COMMAND molo_core_tests "[c4_dump_ro
 add_test(NAME test_ipc_framing COMMAND molo_core_tests "[test_ipc_framing]")
 add_test(NAME test_ipc_router COMMAND molo_core_tests "[test_ipc_router]")
 add_test(NAME a5_detach_shutdown_stress COMMAND molo_core_tests "[a5_detach_shutdown_stress]")
+add_test(NAME molo_vfs_tests COMMAND molo_vfs_tests)
+add_test(NAME b8_path_edges COMMAND molo_vfs_tests "[b8_path_edges]")
