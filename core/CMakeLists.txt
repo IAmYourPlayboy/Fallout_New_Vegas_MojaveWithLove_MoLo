@@ -195,6 +195,26 @@ if(MSVC)
     target_compile_options(molo_vfs_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc /utf-8)
 endif()
 
+add_executable(molo_sdk_tests
+    tests/test_c11_abi.c
+    tests/test_cabi_sdk.cpp
+)
+
+target_link_libraries(molo_sdk_tests PRIVATE
+    molo_core_lib
+    Catch2::Catch2WithMain
+)
+
+if(MSVC)
+    set_source_files_properties(tests/test_c11_abi.c PROPERTIES
+        LANGUAGE C
+        COMPILE_OPTIONS "/TC;/std:c11;/W4;/WX;/utf-8"
+    )
+    set_source_files_properties(tests/test_cabi_sdk.cpp PROPERTIES
+        COMPILE_OPTIONS "/W4;/permissive-;/Zc:__cplusplus;/EHsc;/utf-8"
+    )
+endif()
+
 include(CTest)
 add_test(NAME molo_core_tests COMMAND molo_core_tests)
 add_test(NAME test_phase1_crash_mailbox COMMAND molo_core_tests "[test_phase1_crash_mailbox]")
@@ -215,3 +235,6 @@ add_test(NAME b4_two_handle_anti_zombie COMMAND molo_vfs_tests "[b4_two_handle_a
 add_test(NAME b9_multithread_100k_stress COMMAND molo_vfs_tests "[b9_multithread_100k_stress]")
 add_test(NAME b5_rename_2x2_matrix COMMAND molo_vfs_tests "[b5_rename_2x2_matrix]")
 add_test(NAME b6_cross_volume_and_case4_detach COMMAND molo_vfs_tests "[b6_cross_volume_and_case4_detach]")
+add_test(NAME molo_sdk_tests COMMAND molo_sdk_tests)
+add_test(NAME test_c11_abi COMMAND molo_sdk_tests "[test_c11_abi]")
+add_test(NAME test_cabi_sdk COMMAND molo_sdk_tests "[test_cabi_sdk]")
