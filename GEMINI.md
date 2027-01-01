@@ -10,10 +10,12 @@
 - **SteamStub Purity:** Never patch or hook SteamStub DRM; never write `steam_appid.txt` into the game folder.
 
 ## 2. Monorepo Layout
-- `apps/launcher/` — Tauri v2 desktop app (`src/` React 19 + strict TS, `src-tauri/` Rust 2021+)
+- `apps/launcher/` — Tauri v2 desktop app (`src/` React 19 + strict TS, `src-tauri/` Rust 2021+ with `net/` NetCore, `fos.rs`, unconditional `UiGate`)
 - `core/` — C++20 `Win32` (`x86`) `MoLo.Core.dll` + `molo-bootstrap-x86.exe` + `Catch2` tests
-- `shared/schemas/ipc-v1.schema.json` — Canonical Named Pipe JSON IPC v1 contract
-- `tools/` — PowerShell verification & build scripts (`verify-legal.ps1`, `build.ps1`, `build-v01.ps1`)
+- `shared/molo-net-proto/` — Sync, `#![forbid(unsafe_code)]`, 0-tokio canonical `MoLo Net v1` Fixed-LE wire codec, 34 B HMAC token/PoW, and profile sanitizer
+- `shared/schemas/` — `ipc-v1.schema.json` (Named Pipe JSON IPC v1) and `net-v1.md` (MoLo Net v1 binary wire & REST spec)
+- `services/` — 4-file `molo-chat-server` (`src/{main,edge,hub,vault}.rs`, TLS 1.3 + WS + SQLite WAL + UDS `ctl`), `molo-net-loadgen` (8k TLS+WS proving ground), and Debian 12 `deploy/` configs
+- `tools/` — PowerShell verification & build scripts (`verify-legal.ps1`, `build.ps1` with `-WithNet` / `-All`)
 - `docs/` — Design specs (`docs/superpowers/specs/`), plans (`docs/superpowers/plans/`), coding standards (`docs/standards/coding-standards.md`), and live session handoff (`docs/HANDOFF.md`)
 
 ## 3. Verified Build & Test Commands (Windows PowerShell 5.1)
@@ -58,10 +60,11 @@ npm --prefix apps/launcher run build
 ## 6. Current Milestone Status
 - **Completed Milestones:**
   - `M0 (v0.1 Foundation)` — Merged to `main`, pushed to GitHub, live-verified on Steam FNV PCR (`601/601` files unchanged).
-  - `M0.2 (v0.2 Engineering Launcher Suite)` — Implemented on `feat/v0.2-launcher-suite`, built with `tools/build.ps1` (`VERIFIED_NO_CFG_DEV`), live-verified with per-profile `molo.config.json` plumbing on Steam FNV PCR (`601/601` files unchanged).
-- **Upcoming Architecture Reference:** `docs/superpowers/specs/2027-01-01-adversarial-social-network-review.md` (Adversarial Network Architect blueprint for `v0.3` Global Chat + «Сообщники»).
-- **v0.2 Spec & Plan:** `docs/superpowers/specs/2026-12-31-molo-v02-launcher-suite-design.md`, `docs/superpowers/plans/2026-12-31-molo-v02-launcher-suite.md`
-- **One-Command Build & Verify:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1`
-- **Live Steam PCR Smoke Test:** `cargo test --manifest-path apps/launcher/src-tauri/Cargo.toml --test live_pcr_smoke -- --ignored --nocapture`
-- **Built Artifacts (gitignored):** `core/build/Release/MoLo.Core.dll`, `core/build/Release/molo-bootstrap-x86.exe`, `apps/launcher/src-tauri/target/release/molo-launcher.exe`
-- **v0.1 Spec & Plan:** `docs/superpowers/specs/2026-12-31-molo-foundation-design.md`, `docs/superpowers/plans/2026-12-31-molo-v01-foundation.md`
+  - `M0.2 (v0.2 Engineering Launcher Suite)` — Merged to `main` (`ac769f4`), pushed to GitHub, live-verified with per-profile `molo.config.json` plumbing on Steam FNV PCR (`601/601` files unchanged).
+  - `M0.3 (v0.3 Social Netcode)` — Implemented on `feat/v0.3-social-netcode` per `v16` Consolidated Giga-Plan: `shared/molo-net-proto`, 4-file `molo-chat-server` (`159.8 MiB` RSS at `8,000/8,000` real TLS 1.3 + WS sessions in `2.22s`, `0` holes/dups, `50/50` slow-readers evicted, Signal DoS `0` kicks, live `mtime` TLS rotation `0` drops, `clean_shutdown=1` `100/100` WAL messages `0` lost, `0.1 us` avg `broadcast_lock`), client NetCore + `fos.rs` + unconditional `UiGate` + 3-channel chat & Companions UI (`VERIFIED_NO_CFG_DEV`), live-verified on Steam FNV PCR (`601/601` files unchanged, real CP1251 `.fos` parsed, `ReadOnly Fallout.ini` untouched), Debian 12 systemd/sysctl deploy configs.
+- **Upcoming Milestone (`v0.4`):** System Bridges & Modder SDK (`Approach A`, Spec `v10` `docs/superpowers/specs/2027-01-01-molo-system-bridges-sdk-design.md`, Mega-Plan `docs/superpowers/plans/2027-01-01-molo-v04-system-bridges-sdk-mega-plan.md`).
+- **v0.3 Plan:** `docs/superpowers/plans/2027-01-01-molo-v03-social-netcode-master-plan.md` (`v16`)
+- **One-Command Build & Verify (Full Monorepo + Net):** `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build.ps1 -All`
+- **8k TLS+WS Proving Ground:** `.\services\target\release\molo-net-loadgen.exe --conns 8000`
+- **Live Steam PCR & Read-Only FOS/INI Smoke Test:** `cargo test --manifest-path apps/launcher/src-tauri/Cargo.toml --test live_pcr_smoke -- --ignored --nocapture`
+- **Built Artifacts (gitignored):** `core/build/Release/MoLo.Core.dll`, `core/build/Release/molo-bootstrap-x86.exe`, `apps/launcher/src-tauri/target/release/molo-launcher.exe`, `services/target/release/molo-chat-server.exe`, `services/target/release/molo-net-loadgen.exe`

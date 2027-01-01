@@ -224,7 +224,8 @@ fn live_read_only_fos_and_ini_integrity_smoke() {
         .readonly();
     let hash_before = format!("{:x}", Sha256::digest(&ini_bytes_before));
 
-    let read_res = read_game_ini_in_dir(&ini_dir, &default_data_dir()).expect("read_game_ini_in_dir");
+    let read_res =
+        read_game_ini_in_dir(&ini_dir, &default_data_dir()).expect("read_game_ini_in_dir");
     assert!(read_res.fallout_ini_present);
     assert_eq!(read_res.fallout_ini_readonly, ini_ro_before);
 
@@ -250,8 +251,14 @@ fn live_read_only_fos_and_ini_integrity_smoke() {
         .permissions()
         .readonly();
     let hash_after = format!("{:x}", Sha256::digest(&ini_bytes_after));
-    assert_eq!(hash_before, hash_after, "Fallout.ini bytes must never change");
-    assert_eq!(ini_ro_before, ini_ro_after, "Fallout.ini ReadOnly attr must never change");
+    assert_eq!(
+        hash_before, hash_after,
+        "Fallout.ini bytes must never change"
+    );
+    assert_eq!(
+        ini_ro_before, ini_ro_after,
+        "Fallout.ini ReadOnly attr must never change"
+    );
     println!(
         "LIVE INI + FOS READ-ONLY CHECK PASSED: Fallout.ini readonly={ini_ro_after}, sha256={hash_after}"
     );

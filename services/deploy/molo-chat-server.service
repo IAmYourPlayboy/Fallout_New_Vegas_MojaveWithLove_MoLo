@@ -1,0 +1,51 @@
+# /etc/systemd/system/molo-chat-server.service
+[Unit]
+Description=#MojaveWithLove (MoLo Net v1) Chat & Presence Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=molo
+Group=molo
+ExecStart=/usr/local/bin/molo-chat-server
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Watchdog & Graceful Zero-Loss Drain (SIGTERM -> Drain + 2s -> SQLite WAL TRUNCATE)
+WatchdogSec=30
+TimeoutStopSec=15
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=3
+
+# Resource & Runtime Directory Hardening (UDS /run/molo/admin.sock 0700/0600)
+LimitNOFILE=65536
+MemoryMax=850M
+RuntimeDirectory=molo
+RuntimeDirectoryMode=0700
+StateDirectory=molo
+StateDirectoryMode=0700
+
+# Privilege & Filesystem Sandboxing
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/molo /run/molo
+ReadOnlyPaths=/etc/molo
+
+# Configuration Environment
+Environment=MOLO_BIND_ADDR=0.0.0.0:443
+Environment=MOLO_HEALTH_ADDR=127.0.0.1:9100
+Environment=MOLO_DB_PATH=/var/lib/molo/molo-chat.sqlite
+Environment=MOLO_TLS_CERT=/etc/molo/tls/fullchain.pem
+Environment=MOLO_TLS_KEY=/etc/molo/tls/privkey.pem
+Environment=MOLO_TOKEN_KEYS_FILE=/etc/molo/token-keys.txt
+Environment=MOLO_ADMIN_SOCK=/run/molo/admin.sock
+Environment=MOLO_MAX_CONNS=8000
+Environment=MOLO_POW_DIFFICULTY=19
+
+[Install]
+WantedBy=multi-user.target
