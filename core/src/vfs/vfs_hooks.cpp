@@ -129,6 +129,39 @@ struct PreFoldedLayer {
     std::string plugin_id;
 };
 
+struct DirEntry {
+    std::wstring name;
+    std::wstring folded_name;
+    LARGE_INTEGER creation_time{};
+    LARGE_INTEGER last_access_time{};
+    LARGE_INTEGER last_write_time{};
+    LARGE_INTEGER change_time{};
+    LARGE_INTEGER end_of_file{};
+    LARGE_INTEGER allocation_size{};
+    ULONG attributes = 0;
+    uint64_t file_id_lo = 0;
+    uint64_t file_id_hi = 0;
+};
+
+struct DirHandleState {
+    std::atomic<uint32_t> refcount{1};
+    SRWLOCK lock = SRWLOCK_INIT;
+    Zone virtual_zone = Zone::Passthrough;
+    std::wstring folded_virtual_rel;
+    bool initialized = false;
+    bool has_returned_any = false;
+    std::wstring sticky_pattern;
+    std::vector<DirEntry> entries;
+    size_t cursor = 0;
+
+    void AddRef() noexcept { refcount.fetch_add(1, std::memory_order_relaxed); }
+    void Release() noexcept {
+        if (refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete this;
+        }
+    }
+};
+
 struct VfsHandleSlot {
     Zone zone = Zone::Passthrough;
     Zone virtual_zone = Zone::Passthrough;
@@ -145,6 +178,7 @@ struct VfsHandleSlot {
     bool whiteout_committed = false;
     bool has_read_data = false;
     OverwritePathState* ow_state = nullptr;
+    DirHandleState* dir_state = nullptr;
 };
 
 struct ImmortalVfsRuntime {
@@ -1145,6 +1179,471 @@ NTSTATUS NTAPI DetourNtQueryFullAttributesFile(
     return st;
 }
 
+// POD-only SEH helper for writing merged directory results into untrusted user buffers (no C2712).
+bool SehWriteDirBufferPod(
+    void* dst_buf,
+    const void* src_buf,
+    size_t bytes_to_copy,
+    PIO_STATUS_BLOCK iosb,
+    NTSTATUS status_val) noexcept {
+    __try {
+        if (bytes_to_copy > 0) {
+            std::memcpy(dst_buf, src_buf, bytes_to_copy);
+        }
+        if (iosb != nullptr) {
+            iosb->Status = status_val;
+            iosb->Information = static_cast<ULONG_PTR>(bytes_to_copy);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+uint64_t Fnv1a64Wide(std::wstring_view s, uint64_t seed) noexcept {
+    uint64_t h = seed;
+    for (wchar_t ch : s) {
+        h ^= static_cast<uint64_t>(ch);
+        h *= 1099511628211ULL;
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+bool MatchDosWildcard(std::wstring_view pattern, std::wstring_view name) noexcept {
+    if (pattern.empty() || pattern == L"*" || pattern == L"*.*") {
+        return true;
+    }
+    size_t pi = 0;
+    size_t ni = 0;
+    size_t star_p = std::wstring_view::npos;
+    size_t star_n = 0;
+
+    while (ni < name.size()) {
+        if (pi < pattern.size() &&
+            (pattern[pi] == L'?' || pattern[pi] == L'>' || pattern[pi] == name[ni])) {
+            ++pi;
+            ++ni;
+        } else if (pi < pattern.size() && (pattern[pi] == L'*' || pattern[pi] == L'<')) {
+            star_p = pi++;
+            star_n = ni;
+        } else if (pi < pattern.size() && pattern[pi] == L'"') {
+            // DOS_DOT matches '.' or end-of-name
+            if (name[ni] == L'.') {
+                ++pi;
+                ++ni;
+            } else if (star_p != std::wstring_view::npos) {
+                pi = star_p + 1;
+                ni = ++star_n;
+            } else {
+                return false;
+            }
+        } else if (star_p != std::wstring_view::npos) {
+            pi = star_p + 1;
+            ni = ++star_n;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pattern.size() &&
+           (pattern[pi] == L'*' || pattern[pi] == L'<' || pattern[pi] == L'"' ||
+            pattern[pi] == L'>')) {
+        ++pi;
+    }
+    return pi == pattern.size();
+}
+
+void EnumeratePhysicalDirInto(
+    const std::wstring& dir_nt,
+    Zone virtual_zone,
+    std::wstring_view dir_folded_rel,
+    const std::unordered_set<std::wstring>& whiteouts,
+    std::unordered_set<std::wstring>& seen,
+    std::vector<DirEntry>& out) {
+    if (dir_nt.empty()) {
+        return;
+    }
+    ReentrancyGuard guard;
+    const std::wstring search = Win32FromNtPath(dir_nt) + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE fh = ::FindFirstFileExW(
+        search.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (fh == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        const std::wstring_view fname(fd.cFileName);
+        if (fname == L"." || fname == L"..") {
+            continue;
+        }
+        std::wstring folded(fname);
+        FoldUnicodeInPlace(folded.data(), folded.size());
+        if (seen.find(folded) != seen.end()) {
+            continue;
+        }
+
+        std::wstring child_rel;
+        if (!dir_folded_rel.empty()) {
+            child_rel.assign(dir_folded_rel);
+            child_rel.push_back(L'\\');
+        }
+        child_rel.append(folded);
+
+        if (whiteouts.find(MakeWhiteoutKey(virtual_zone, child_rel)) != whiteouts.end()) {
+            seen.insert(folded);
+            continue;
+        }
+
+        seen.insert(folded);
+        DirEntry e{};
+        e.name.assign(fname);
+        e.folded_name = std::move(folded);
+        e.creation_time.LowPart = fd.ftCreationTime.dwLowDateTime;
+        e.creation_time.HighPart = static_cast<LONG>(fd.ftCreationTime.dwHighDateTime);
+        e.last_access_time.LowPart = fd.ftLastAccessTime.dwLowDateTime;
+        e.last_access_time.HighPart = static_cast<LONG>(fd.ftLastAccessTime.dwHighDateTime);
+        e.last_write_time.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        e.last_write_time.HighPart = static_cast<LONG>(fd.ftLastWriteTime.dwHighDateTime);
+        e.change_time = e.last_write_time;
+        e.end_of_file.LowPart = fd.nFileSizeLow;
+        e.end_of_file.HighPart = static_cast<LONG>(fd.nFileSizeHigh);
+        e.allocation_size.QuadPart = (e.end_of_file.QuadPart + 4095LL) & ~4095LL;
+        e.attributes = fd.dwFileAttributes;
+        if (virtual_zone == Zone::DocsIni && (e.attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            e.attributes &= ~FILE_ATTRIBUTE_READONLY;
+        }
+        e.file_id_lo = Fnv1a64Wide(child_rel, 14695981039346656037ULL);
+        e.file_id_hi = Fnv1a64Wide(e.folded_name, 0x9E3779B97F4A7C15ULL);
+        out.push_back(std::move(e));
+    } while (::FindNextFileW(fh, &fd) != FALSE);
+    ::FindClose(fh);
+}
+
+void BuildMergedDirSnapshot(ImmortalVfsRuntime& rt, DirHandleState& st) {
+    st.entries.clear();
+    st.cursor = 0;
+
+    // Brief shared snapshot of layers, shim path, and whiteouts — zero syscalls under srwlock!
+    std::vector<std::wstring> search_dirs;
+    std::wstring shim_nt;
+    std::unordered_set<std::wstring> whiteouts_copy;
+    {
+        ::AcquireSRWLockShared(&rt.srwlock);
+        whiteouts_copy = rt.whiteouts;
+        shim_nt = rt.xnvse_shim_nt;
+
+        // 1. Overwrite layer first (highest priority)
+        search_dirs.push_back(BuildOverwriteNtPath(rt, st.virtual_zone, st.folded_virtual_rel));
+
+        // 2. Mod layers (highest priority first)
+        const auto* layer_vec = (st.virtual_zone == Zone::GameData)     ? &rt.data_layers
+                                : (st.virtual_zone == Zone::DocsIni)    ? &rt.docs_ini_layers
+                                : (st.virtual_zone == Zone::PluginsTxt) ? &rt.plugins_txt_layers
+                                                                        : nullptr;
+        if (layer_vec != nullptr) {
+            for (auto it = layer_vec->rbegin(); it != layer_vec->rend(); ++it) {
+                std::wstring p = it->source_nt_prefix;
+                if (!st.folded_virtual_rel.empty()) {
+                    p.push_back(L'\\');
+                    p.append(st.folded_virtual_rel);
+                }
+                search_dirs.push_back(std::move(p));
+            }
+        }
+
+        // 3. Base lower directory
+        search_dirs.push_back(BuildBaseLowerNtPath(rt, st.virtual_zone, st.folded_virtual_rel));
+        ::ReleaseSRWLockShared(&rt.srwlock);
+    }
+
+    std::unordered_set<std::wstring> seen;
+
+    // Virtual molo_xnvse_shim.dll wins unconditionally inside Data\NVSE\Plugins!
+    if (st.virtual_zone == Zone::GameData && st.folded_virtual_rel == L"nvse\\plugins" &&
+        !shim_nt.empty()) {
+        ReentrancyGuard guard;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (::GetFileAttributesExW(Win32FromNtPath(shim_nt).c_str(), GetFileExInfoStandard, &fad) !=
+            FALSE) {
+            seen.insert(L"molo_xnvse_shim.dll");
+            DirEntry e{};
+            e.name = L"molo_xnvse_shim.dll";
+            e.folded_name = L"molo_xnvse_shim.dll";
+            e.creation_time.LowPart = fad.ftCreationTime.dwLowDateTime;
+            e.creation_time.HighPart = static_cast<LONG>(fad.ftCreationTime.dwHighDateTime);
+            e.last_access_time.LowPart = fad.ftLastAccessTime.dwLowDateTime;
+            e.last_access_time.HighPart = static_cast<LONG>(fad.ftLastAccessTime.dwHighDateTime);
+            e.last_write_time.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+            e.last_write_time.HighPart = static_cast<LONG>(fad.ftLastWriteTime.dwHighDateTime);
+            e.change_time = e.last_write_time;
+            e.end_of_file.LowPart = fad.nFileSizeLow;
+            e.end_of_file.HighPart = static_cast<LONG>(fad.nFileSizeHigh);
+            e.allocation_size.QuadPart = (e.end_of_file.QuadPart + 4095LL) & ~4095LL;
+            e.attributes = fad.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+            e.file_id_lo = Fnv1a64Wide(L"nvse\\plugins\\molo_xnvse_shim.dll", 14695981039346656037ULL);
+            e.file_id_hi = 0x514D0104ULL;
+            st.entries.push_back(std::move(e));
+        }
+    }
+
+    for (const auto& dir_nt : search_dirs) {
+        EnumeratePhysicalDirInto(
+            dir_nt, st.virtual_zone, st.folded_virtual_rel, whiteouts_copy, seen, st.entries);
+    }
+
+    // Ensure virtual NVSE / Plugins subdirectories appear when xnvse_shim_nt is configured
+    if (st.virtual_zone == Zone::GameData && !shim_nt.empty()) {
+        auto add_vdir = [&](const wchar_t* display, const wchar_t* folded) {
+            if (seen.insert(folded).second) {
+                DirEntry e{};
+                e.name = display;
+                e.folded_name = folded;
+                e.attributes = FILE_ATTRIBUTE_DIRECTORY;
+                e.file_id_lo = Fnv1a64Wide(folded, 14695981039346656037ULL);
+                e.file_id_hi = 0x44495201ULL;
+                st.entries.push_back(std::move(e));
+            }
+        };
+        if (st.folded_virtual_rel.empty()) {
+            add_vdir(L"NVSE", L"nvse");
+        } else if (st.folded_virtual_rel == L"nvse") {
+            add_vdir(L"Plugins", L"plugins");
+        }
+    }
+
+    std::sort(st.entries.begin(), st.entries.end(), [](const DirEntry& a, const DirEntry& b) {
+        return a.folded_name < b.folded_name;
+    });
+}
+
+size_t FixedHeaderSizeForDirClass(ULONG info_class) noexcept {
+    switch (info_class) {
+        case 1:  return 64;   // FileDirectoryInformation
+        case 2:  return 68;   // FileFullDirectoryInformation
+        case 3:  return 94;   // FileBothDirectoryInformation
+        case 12: return 12;   // FileNamesInformation
+        case 37: return 104;  // FileIdBothDirectoryInformation
+        case 38: return 80;   // FileIdFullDirectoryInformation
+        case 60: return 88;   // FileIdExtdDirectoryInformation
+        case 63: return 114;  // FileIdExtdBothDirectoryInformation
+        default: return 0;
+    }
+}
+
+void WriteDirEntryInto(
+    uint8_t* dst,
+    ULONG info_class,
+    const DirEntry& e,
+    ULONG file_index,
+    uint32_t next_entry_offset,
+    size_t name_bytes_to_write) noexcept {
+    const size_t hdr_size = FixedHeaderSizeForDirClass(info_class);
+    std::memset(dst, 0, hdr_size);
+
+    auto put32 = [&](size_t off, uint32_t v) { std::memcpy(dst + off, &v, 4); };
+    auto put64 = [&](size_t off, int64_t v) { std::memcpy(dst + off, &v, 8); };
+
+    put32(0, next_entry_offset);
+    put32(4, file_index);
+
+    if (info_class == 12) {
+        put32(8, static_cast<uint32_t>(e.name.size() * sizeof(wchar_t)));
+        if (name_bytes_to_write > 0) {
+            std::memcpy(dst + 12, e.name.data(), name_bytes_to_write);
+        }
+        return;
+    }
+
+    put64(8, e.creation_time.QuadPart);
+    put64(16, e.last_access_time.QuadPart);
+    put64(24, e.last_write_time.QuadPart);
+    put64(32, e.change_time.QuadPart);
+    put64(40, e.end_of_file.QuadPart);
+    put64(48, e.allocation_size.QuadPart);
+    put32(56, e.attributes);
+    put32(60, static_cast<uint32_t>(e.name.size() * sizeof(wchar_t)));
+
+    switch (info_class) {
+        case 37:  // FileIdBothDirectoryInformation
+            std::memcpy(dst + 96, &e.file_id_lo, 8);
+            break;
+        case 38:  // FileIdFullDirectoryInformation
+            std::memcpy(dst + 72, &e.file_id_lo, 8);
+            break;
+        case 60:  // FileIdExtdDirectoryInformation
+        case 63:  // FileIdExtdBothDirectoryInformation
+            std::memcpy(dst + 72, &e.file_id_lo, 8);
+            std::memcpy(dst + 80, &e.file_id_hi, 8);
+            break;
+        default:
+            break;
+    }
+
+    if (name_bytes_to_write > 0) {
+        std::memcpy(dst + hdr_size, e.name.data(), name_bytes_to_write);
+    }
+}
+
+NTSTATUS HandleQueryDirectoryCommon(
+    HANDLE FileHandle,
+    HANDLE Event,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    PVOID FileInformation,
+    ULONG Length,
+    ULONG FileInformationClass,
+    bool return_single_entry,
+    bool restart_scan,
+    PUNICODE_STRING FileName) noexcept {
+    auto* rt = g_runtime.load(std::memory_order_acquire);
+    if (rt == nullptr) {
+        return kStatusNoSuchFile;
+    }
+
+    // Look up tracked directory handle and acquire refcounted DirHandleState*
+    DirHandleState* dir_state = nullptr;
+    {
+        ::AcquireSRWLockShared(&rt->srwlock);
+        const auto it = rt->handle_table.find(FileHandle);
+        if (it != rt->handle_table.end() && it->second.is_directory &&
+            IsProtectedZone(it->second.virtual_zone)) {
+            if (it->second.dir_state != nullptr) {
+                dir_state = it->second.dir_state;
+                dir_state->AddRef();
+            }
+        }
+        ::ReleaseSRWLockShared(&rt->srwlock);
+    }
+
+    if (dir_state == nullptr) {
+        // Check under exclusive lock to lazily attach DirHandleState if handle is a protected dir
+        ::AcquireSRWLockExclusive(&rt->srwlock);
+        const auto it = rt->handle_table.find(FileHandle);
+        if (it != rt->handle_table.end() && it->second.is_directory &&
+            IsProtectedZone(it->second.virtual_zone)) {
+            if (it->second.dir_state == nullptr) {
+                auto* created = new (std::nothrow) DirHandleState();
+                if (created != nullptr) {
+                    created->virtual_zone = it->second.virtual_zone;
+                    created->folded_virtual_rel = it->second.folded_virtual_rel;
+                    it->second.dir_state = created;
+                }
+            }
+            if (it->second.dir_state != nullptr) {
+                dir_state = it->second.dir_state;
+                dir_state->AddRef();
+            }
+        }
+        ::ReleaseSRWLockExclusive(&rt->srwlock);
+    }
+
+    if (dir_state == nullptr) {
+        return static_cast<NTSTATUS>(0x7FFFFFFFL);  // Sentinel: caller should forward to orig
+    }
+
+    const size_t hdr_size = FixedHeaderSizeForDirClass(FileInformationClass);
+    if (hdr_size == 0) {
+        dir_state->Release();
+        return static_cast<NTSTATUS>(0x7FFFFFFFL);  // Unsupported class -> passthrough
+    }
+
+    if (Length < hdr_size + sizeof(wchar_t)) {
+        dir_state->Release();
+        return kStatusInfoLengthMismatch;
+    }
+
+    ::AcquireSRWLockExclusive(&dir_state->lock);
+
+    if (!dir_state->initialized || restart_scan) {
+        BuildMergedDirSnapshot(*rt, *dir_state);
+        dir_state->has_returned_any = false;
+        if (FileName != nullptr && FileName->Buffer != nullptr && FileName->Length > 0 &&
+            (FileName->Length & 1U) == 0) {
+            std::wstring pat(FileName->Buffer, FileName->Length / sizeof(wchar_t));
+            FoldUnicodeInPlace(pat.data(), pat.size());
+            dir_state->sticky_pattern = std::move(pat);
+        } else if (!dir_state->initialized || restart_scan) {
+            dir_state->sticky_pattern.clear();
+        }
+        dir_state->initialized = true;
+    }
+
+    std::vector<uint8_t> staging;
+    staging.reserve(std::min<size_t>(Length, 65536));
+    size_t last_entry_offset = 0;
+    size_t entries_written = 0;
+    bool overflow = false;
+
+    while (dir_state->cursor < dir_state->entries.size()) {
+        const DirEntry& e = dir_state->entries[dir_state->cursor];
+        if (!MatchDosWildcard(dir_state->sticky_pattern, e.folded_name)) {
+            ++dir_state->cursor;
+            continue;
+        }
+
+        const size_t name_bytes = e.name.size() * sizeof(wchar_t);
+        const size_t raw_size = hdr_size + name_bytes;
+        const size_t aligned_offset = (staging.size() + 7U) & ~size_t(7U);
+
+        if (aligned_offset + raw_size > Length) {
+            if (entries_written == 0) {
+                // Partial 1st entry with truncated filename -> STATUS_BUFFER_OVERFLOW
+                const size_t avail_name = (Length > hdr_size) ? ((Length - hdr_size) & ~size_t(1U)) : 0;
+                staging.resize(hdr_size + avail_name, 0);
+                WriteDirEntryInto(
+                    staging.data(), FileInformationClass, e,
+                    static_cast<ULONG>(dir_state->cursor), 0, avail_name);
+                ++dir_state->cursor;
+                entries_written = 1;
+                overflow = true;
+            }
+            break;
+        }
+
+        if (entries_written > 0) {
+            const uint32_t delta = static_cast<uint32_t>(aligned_offset - last_entry_offset);
+            std::memcpy(staging.data() + last_entry_offset, &delta, sizeof(delta));
+        }
+
+        staging.resize(aligned_offset + raw_size, 0);
+        WriteDirEntryInto(
+            staging.data() + aligned_offset, FileInformationClass, e,
+            static_cast<ULONG>(dir_state->cursor), 0, name_bytes);
+        last_entry_offset = aligned_offset;
+        ++entries_written;
+        ++dir_state->cursor;
+
+        if (return_single_entry) {
+            break;
+        }
+    }
+
+    NTSTATUS status = kStatusSuccess;
+    if (entries_written == 0) {
+        status = dir_state->has_returned_any ? kStatusNoMoreFiles : kStatusNoSuchFile;
+    } else {
+        dir_state->has_returned_any = true;
+        status = overflow ? kStatusBufferOverflow : kStatusSuccess;
+    }
+
+    ::ReleaseSRWLockExclusive(&dir_state->lock);
+    dir_state->Release();
+
+    if (entries_written == 0) {
+        if (IoStatusBlock != nullptr) {
+            (void)SehWriteDirBufferPod(FileInformation, nullptr, 0, IoStatusBlock, status);
+        }
+        return status;
+    }
+
+    if (!SehWriteDirBufferPod(FileInformation, staging.data(), staging.size(), IoStatusBlock, status)) {
+        return kStatusAccessViolation;
+    }
+
+    if (Event != nullptr) {
+        ::SetEvent(Event);
+    }
+    return status;
+}
+
 NTSTATUS NTAPI DetourNtQueryDirectoryFile(
     HANDLE FileHandle,
     HANDLE Event,
@@ -1157,9 +1656,23 @@ NTSTATUS NTAPI DetourNtQueryDirectoryFile(
     BOOLEAN ReturnSingleEntry,
     PUNICODE_STRING FileName,
     BOOLEAN RestartScan) {
-    return g_orig_NtQueryDirectoryFile.load(std::memory_order_acquire)(
-        FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
-        FileInformationClass, ReturnSingleEntry, FileName, RestartScan);
+    const auto orig = g_orig_NtQueryDirectoryFile.load(std::memory_order_acquire);
+    if (!g_vfs_armed.load(std::memory_order_acquire) || IsDllShutdownInProgress() ||
+        IsVfsReentrant() || FileHandle == nullptr) {
+        return orig(
+            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
+            FileInformationClass, ReturnSingleEntry, FileName, RestartScan);
+    }
+
+    const NTSTATUS st = HandleQueryDirectoryCommon(
+        FileHandle, Event, IoStatusBlock, FileInformation, Length, FileInformationClass,
+        ReturnSingleEntry != FALSE, RestartScan != FALSE, FileName);
+    if (st == static_cast<NTSTATUS>(0x7FFFFFFFL)) {
+        return orig(
+            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
+            FileInformationClass, ReturnSingleEntry, FileName, RestartScan);
+    }
+    return st;
 }
 
 NTSTATUS NTAPI DetourNtQueryDirectoryFileEx(
@@ -1173,9 +1686,28 @@ NTSTATUS NTAPI DetourNtQueryDirectoryFileEx(
     ULONG FileInformationClass,
     ULONG QueryFlags,
     PUNICODE_STRING FileName) {
-    return g_orig_NtQueryDirectoryFileEx.load(std::memory_order_acquire)(
-        FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
-        FileInformationClass, QueryFlags, FileName);
+    const auto orig = g_orig_NtQueryDirectoryFileEx.load(std::memory_order_acquire);
+    if (!g_vfs_armed.load(std::memory_order_acquire) || IsDllShutdownInProgress() ||
+        IsVfsReentrant() || FileHandle == nullptr) {
+        return orig(
+            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
+            FileInformationClass, QueryFlags, FileName);
+    }
+
+    constexpr ULONG kSlRestartScan = 0x01;
+    constexpr ULONG kSlReturnSingleEntry = 0x02;
+    const bool restart = (QueryFlags & kSlRestartScan) != 0;
+    const bool single = (QueryFlags & kSlReturnSingleEntry) != 0;
+
+    const NTSTATUS st = HandleQueryDirectoryCommon(
+        FileHandle, Event, IoStatusBlock, FileInformation, Length, FileInformationClass, single,
+        restart, FileName);
+    if (st == static_cast<NTSTATUS>(0x7FFFFFFFL)) {
+        return orig(
+            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation, Length,
+            FileInformationClass, QueryFlags, FileName);
+    }
+    return st;
 }
 
 NTSTATUS NTAPI DetourNtSetInformationFile(
@@ -1224,6 +1756,11 @@ NTSTATUS NTAPI DetourNtClose(HANDLE Handle) {
     const NTSTATUS st = orig(Handle);
     if (!had_slot) {
         return st;
+    }
+
+    if (slot.dir_state != nullptr) {
+        slot.dir_state->Release();
+        slot.dir_state = nullptr;
     }
 
     if (slot.is_protected && (slot.opened_delete_on_close || slot.delete_on_close) &&
@@ -1431,6 +1968,12 @@ void ResetVfsStateForTest() {
         return;
     }
     ::AcquireSRWLockExclusive(&rt->srwlock);
+    for (auto& [_, slot] : rt->handle_table) {
+        if (slot.dir_state != nullptr) {
+            slot.dir_state->Release();
+            slot.dir_state = nullptr;
+        }
+    }
     rt->whiteouts.clear();
     rt->handle_table.clear();
     rt->ow_path_map.clear();

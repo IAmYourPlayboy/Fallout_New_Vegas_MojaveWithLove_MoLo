@@ -63,6 +63,12 @@ using NtOpenFileFn = NTSTATUS(NTAPI*)(
 using NtQueryAttributesFileFn = NTSTATUS(NTAPI*)(POBJECT_ATTRIBUTES, FILE_BASIC_INFORMATION_LOCAL*);
 using NtQueryFullAttributesFileFn =
     NTSTATUS(NTAPI*)(POBJECT_ATTRIBUTES, FILE_NETWORK_OPEN_INFORMATION_LOCAL*);
+using NtQueryDirectoryFileFn = NTSTATUS(NTAPI*)(
+    HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG, BOOLEAN,
+    PUNICODE_STRING, BOOLEAN);
+using NtQueryDirectoryFileExFn = NTSTATUS(NTAPI*)(
+    HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG, ULONG,
+    PUNICODE_STRING);
 using NtCloseFn = NTSTATUS(NTAPI*)(HANDLE);
 
 struct NtApi {
@@ -70,6 +76,8 @@ struct NtApi {
     NtOpenFileFn open_file = nullptr;
     NtQueryAttributesFileFn query_attrs = nullptr;
     NtQueryFullAttributesFileFn query_full_attrs = nullptr;
+    NtQueryDirectoryFileFn query_dir = nullptr;
+    NtQueryDirectoryFileExFn query_dir_ex = nullptr;
     NtCloseFn close = nullptr;
 
     NtApi() {
@@ -80,6 +88,10 @@ struct NtApi {
             reinterpret_cast<NtQueryAttributesFileFn>(::GetProcAddress(ntdll, "NtQueryAttributesFile"));
         query_full_attrs = reinterpret_cast<NtQueryFullAttributesFileFn>(
             ::GetProcAddress(ntdll, "NtQueryFullAttributesFile"));
+        query_dir =
+            reinterpret_cast<NtQueryDirectoryFileFn>(::GetProcAddress(ntdll, "NtQueryDirectoryFile"));
+        query_dir_ex = reinterpret_cast<NtQueryDirectoryFileExFn>(
+            ::GetProcAddress(ntdll, "NtQueryDirectoryFileEx"));
         close = reinterpret_cast<NtCloseFn>(::GetProcAddress(ntdll, "NtClose"));
     }
 };
@@ -410,5 +422,288 @@ TEST_CASE("B3: FILE_CREATE collision, FILE_OVERWRITE without CoW, and whiteout c
         REQUIRE(NT_SUCCESS(st4));
         nt.close(h2);
         REQUIRE(ExistsPhysical(sb.overwrite_dir / L"data" / L"falloutnv.esm"));
+    }
+}
+
+TEST_CASE("B7: NtQueryDirectoryFile/Ex merges 3 layers across all 8 info classes with SEH & status codes",
+          "[b7_query_directory_all_8_classes]") {
+    VfsTestSandbox sb(L"b7");
+    NtApi nt;
+
+    // Seed lower file to whiteout, overwrite override of existing.txt, overwrite-only file, and decoy shim
+    {
+        ReentrancyGuard guard;
+        WriteBytes(sb.game_data / L"whited_out.txt", "SECRET_LOWER");
+        WriteBytes(sb.game_data / L"NVSE" / L"Plugins" / L"molo_xnvse_shim.dll", "SHORT");
+    }
+    // Create overwrite-only file & overwrite existing.txt with distinct length (25 bytes)
+    {
+        HANDLE h = ::CreateFileW(
+            (sb.game_data / L"ov_only.esp").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        ::WriteFile(h, "OV_ESP_PAYLOAD", 14, &w, nullptr);
+        ::CloseHandle(h);
+    }
+    {
+        HANDLE h = ::CreateFileW(
+            (sb.game_data / L"existing.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        ::WriteFile(h, "OVERWRITE_LONGER_CONTENT!", 25, &w, nullptr);
+        ::CloseHandle(h);
+    }
+    // Whiteout whited_out.txt via FILE_DELETE_ON_CLOSE
+    {
+        std::wstring nt_p = ToNtPath(sb.game_data / L"whited_out.txt");
+        UNICODE_STRING u{};
+        u.Buffer = nt_p.data();
+        u.Length = static_cast<USHORT>(nt_p.size() * sizeof(wchar_t));
+        u.MaximumLength = static_cast<USHORT>((nt_p.size() + 1) * sizeof(wchar_t));
+        OBJECT_ATTRIBUTES oa{};
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+        IO_STATUS_BLOCK iosb{};
+        HANDLE h = nullptr;
+        REQUIRE(NT_SUCCESS(nt.create_file(
+            &h, DELETE | SYNCHRONIZE, &oa, &iosb, nullptr, FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+            FILE_DELETE_ON_CLOSE, nullptr, 0)));
+        nt.close(h);
+    }
+
+    // Open game_data directory handle
+    HANDLE dir_h = ::CreateFileW(
+        sb.game_data.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    REQUIRE(dir_h != INVALID_HANDLE_VALUE);
+
+    // Exercise ALL 8 NT directory info classes!
+    const ULONG classes[8] = {1, 2, 3, 12, 37, 38, 60, 63};
+    const size_t name_offsets[8] = {64, 68, 94, 12, 104, 80, 88, 114};
+    const size_t name_len_offsets[8] = {60, 60, 60, 8, 60, 60, 60, 60};
+
+    for (int ci = 0; ci < 8; ++ci) {
+        std::vector<uint8_t> buf(16384, 0);
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS st = nt.query_dir(
+            dir_h, nullptr, nullptr, nullptr, &iosb, buf.data(), static_cast<ULONG>(buf.size()),
+            classes[ci], FALSE, nullptr, TRUE);
+        REQUIRE(NT_SUCCESS(st));
+        REQUIRE(iosb.Information > 0);
+
+        std::vector<std::wstring> names;
+        uint64_t existing_size = 0;
+        size_t off = 0;
+        for (;;) {
+            REQUIRE((off % 8) == 0);
+            uint32_t next_off = 0;
+            std::memcpy(&next_off, buf.data() + off, sizeof(next_off));
+            if (next_off != 0) {
+                REQUIRE((next_off % 8) == 0);
+            }
+            uint32_t fname_bytes = 0;
+            std::memcpy(&fname_bytes, buf.data() + off + name_len_offsets[ci], sizeof(fname_bytes));
+            const auto* fname_ptr =
+                reinterpret_cast<const wchar_t*>(buf.data() + off + name_offsets[ci]);
+            std::wstring name(fname_ptr, fname_bytes / sizeof(wchar_t));
+            std::wstring lower_name = name;
+            FoldUnicodeInPlace(lower_name.data(), lower_name.size());
+            names.push_back(lower_name);
+
+            if (lower_name == L"existing.txt" && classes[ci] != 12) {
+                // EndOfFile is at offset 40 in classes 1,2,3,37,38,60,63
+                std::memcpy(&existing_size, buf.data() + off + 40, sizeof(existing_size));
+            }
+            if (next_off == 0) {
+                break;
+            }
+            off += next_off;
+        }
+
+        // Verify 3-layer merge, deduplication (existing.txt once with overwrite size 25), and whiteout hiding!
+        int existing_count = 0;
+        bool has_mod_only = false;
+        bool has_ov_only = false;
+        bool has_esm = false;
+        bool has_whited = false;
+        for (const auto& n : names) {
+            if (n == L"existing.txt") ++existing_count;
+            if (n == L"mod_only.esp") has_mod_only = true;
+            if (n == L"ov_only.esp") has_ov_only = true;
+            if (n == L"falloutnv.esm") has_esm = true;
+            if (n == L"whited_out.txt") has_whited = true;
+        }
+        REQUIRE(existing_count == 1);
+        if (classes[ci] != 12) {
+            REQUIRE(existing_size == 25);
+        }
+        REQUIRE(has_mod_only);
+        REQUIRE(has_ov_only);
+        REQUIRE(has_esm);
+        REQUIRE_FALSE(has_whited);
+    }
+
+    // Edge statuses: tiny buffer -> STATUS_INFO_LENGTH_MISMATCH
+    {
+        uint8_t tiny[4]{};
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS st =
+            nt.query_dir(dir_h, nullptr, nullptr, nullptr, &iosb, tiny, sizeof(tiny), 3, TRUE, nullptr, TRUE);
+        REQUIRE(st == static_cast<NTSTATUS>(0xC0000004L));
+    }
+
+    // Partial 1st entry filename -> STATUS_BUFFER_OVERFLOW (FileNamesInformation header = 12B, 14B fits 1 wchar!)
+    {
+        std::wstring pat = L"mod_only.esp";
+        UNICODE_STRING pat_u{};
+        pat_u.Buffer = pat.data();
+        pat_u.Length = static_cast<USHORT>(pat.size() * sizeof(wchar_t));
+        pat_u.MaximumLength = static_cast<USHORT>((pat.size() + 1) * sizeof(wchar_t));
+        uint8_t small_buf[16]{};
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS st = nt.query_dir(
+            dir_h, nullptr, nullptr, nullptr, &iosb, small_buf, sizeof(small_buf), 12, TRUE, &pat_u, TRUE);
+        REQUIRE(st == static_cast<NTSTATUS>(0x80000005L));
+    }
+
+    // Sticky wildcard *.esp + STATUS_NO_MORE_FILES + NtQueryDirectoryFileEx Event + QueryFlags
+    {
+        std::wstring pat = L"*.esp";
+        UNICODE_STRING pat_u{};
+        pat_u.Buffer = pat.data();
+        pat_u.Length = static_cast<USHORT>(pat.size() * sizeof(wchar_t));
+        pat_u.MaximumLength = static_cast<USHORT>((pat.size() + 1) * sizeof(wchar_t));
+
+        HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        REQUIRE(ev != nullptr);
+        std::vector<uint8_t> buf(4096, 0);
+        IO_STATUS_BLOCK iosb{};
+
+        // First call with *.esp & SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY
+        NTSTATUS st = nt.query_dir_ex != nullptr
+                          ? nt.query_dir_ex(
+                                dir_h, ev, nullptr, nullptr, &iosb, buf.data(),
+                                static_cast<ULONG>(buf.size()), 12, 0x03, &pat_u)
+                          : nt.query_dir(
+                                dir_h, ev, nullptr, nullptr, &iosb, buf.data(),
+                                static_cast<ULONG>(buf.size()), 12, TRUE, &pat_u, TRUE);
+        REQUIRE(NT_SUCCESS(st));
+        REQUIRE(::WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+        ::ResetEvent(ev);
+
+        // Second call with FileName = nullptr, RestartScan = FALSE -> sticky *.esp yields 2nd .esp
+        st = nt.query_dir(
+            dir_h, ev, nullptr, nullptr, &iosb, buf.data(), static_cast<ULONG>(buf.size()), 12,
+            TRUE, nullptr, FALSE);
+        REQUIRE(NT_SUCCESS(st));
+        REQUIRE(::WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+
+        // Third call -> STATUS_NO_MORE_FILES
+        st = nt.query_dir(
+            dir_h, nullptr, nullptr, nullptr, &iosb, buf.data(), static_cast<ULONG>(buf.size()), 12,
+            TRUE, nullptr, FALSE);
+        REQUIRE(st == static_cast<NTSTATUS>(0x80000006L));
+        ::CloseHandle(ev);
+    }
+
+    // Empty initial match -> STATUS_NO_SUCH_FILE
+    {
+        std::wstring pat = L"*.doesnotexist";
+        UNICODE_STRING pat_u{};
+        pat_u.Buffer = pat.data();
+        pat_u.Length = static_cast<USHORT>(pat.size() * sizeof(wchar_t));
+        pat_u.MaximumLength = static_cast<USHORT>((pat.size() + 1) * sizeof(wchar_t));
+        std::vector<uint8_t> buf(4096, 0);
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS st = nt.query_dir(
+            dir_h, nullptr, nullptr, nullptr, &iosb, buf.data(), static_cast<ULONG>(buf.size()), 12,
+            FALSE, &pat_u, TRUE);
+        REQUIRE(st == static_cast<NTSTATUS>(0xC000000FL));
+    }
+
+    // Invalid user buffer pointer -> POD SEH catches AV and returns STATUS_ACCESS_VIOLATION!
+    {
+        IO_STATUS_BLOCK iosb{};
+        const NTSTATUS st = nt.query_dir(
+            dir_h, nullptr, nullptr, nullptr, &iosb, reinterpret_cast<PVOID>(0x00000010), 4096, 12,
+            FALSE, nullptr, TRUE);
+        REQUIRE(st == static_cast<NTSTATUS>(0xC0000005L));
+    }
+
+    ::CloseHandle(dir_h);
+
+    // Virtual NVSE\Plugins directory surfaces virtual molo_xnvse_shim.dll with virtual shim size (19 B, NOT 5 B decoy!)
+    {
+        HANDLE nvse_h = ::CreateFileW(
+            (sb.game_data / L"NVSE" / L"Plugins").c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        REQUIRE(nvse_h != INVALID_HANDLE_VALUE);
+        std::vector<uint8_t> buf(8192, 0);
+        IO_STATUS_BLOCK iosb{};
+        REQUIRE(NT_SUCCESS(nt.query_dir(
+            nvse_h, nullptr, nullptr, nullptr, &iosb, buf.data(), static_cast<ULONG>(buf.size()), 3,
+            FALSE, nullptr, TRUE)));
+        bool saw_virtual_shim = false;
+        size_t off = 0;
+        for (;;) {
+            uint32_t next_off = 0;
+            uint32_t fname_bytes = 0;
+            uint64_t fsize = 0;
+            std::memcpy(&next_off, buf.data() + off, 4);
+            std::memcpy(&fsize, buf.data() + off + 40, 8);
+            std::memcpy(&fname_bytes, buf.data() + off + 60, 4);
+            std::wstring name(
+                reinterpret_cast<const wchar_t*>(buf.data() + off + 94),
+                fname_bytes / sizeof(wchar_t));
+            FoldUnicodeInPlace(name.data(), name.size());
+            if (name == L"molo_xnvse_shim.dll") {
+                REQUIRE(fsize == 19);  // "VIRTUAL_SHIM_BINARY"
+                saw_virtual_shim = true;
+            }
+            if (next_off == 0) break;
+            off += next_off;
+        }
+        REQUIRE(saw_virtual_shim);
+        ::CloseHandle(nvse_h);
+    }
+
+    // Virtual DocsIni directory enumeration clears FILE_ATTRIBUTE_READONLY on Fallout.ini!
+    {
+        HANDLE docs_h = ::CreateFileW(
+            sb.docs_ini.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        REQUIRE(docs_h != INVALID_HANDLE_VALUE);
+        std::vector<uint8_t> buf(8192, 0);
+        IO_STATUS_BLOCK iosb{};
+        REQUIRE(NT_SUCCESS(nt.query_dir(
+            docs_h, nullptr, nullptr, nullptr, &iosb, buf.data(), static_cast<ULONG>(buf.size()), 3,
+            FALSE, nullptr, TRUE)));
+        bool saw_ini = false;
+        size_t off = 0;
+        for (;;) {
+            uint32_t next_off = 0;
+            uint32_t attrs = 0;
+            uint32_t fname_bytes = 0;
+            std::memcpy(&next_off, buf.data() + off, 4);
+            std::memcpy(&attrs, buf.data() + off + 56, 4);
+            std::memcpy(&fname_bytes, buf.data() + off + 60, 4);
+            std::wstring name(
+                reinterpret_cast<const wchar_t*>(buf.data() + off + 94),
+                fname_bytes / sizeof(wchar_t));
+            FoldUnicodeInPlace(name.data(), name.size());
+            if (name == L"fallout.ini") {
+                REQUIRE((attrs & FILE_ATTRIBUTE_READONLY) == 0);
+                saw_ini = true;
+            }
+            if (next_off == 0) break;
+            off += next_off;
+        }
+        REQUIRE(saw_ini);
+        ::CloseHandle(docs_h);
     }
 }
